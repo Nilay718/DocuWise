@@ -20,12 +20,12 @@ Institutional offices, research groups, and students regularly manage mixed arch
 
 ## 2. Key Features
 
-- **Workspace & UX Flows:** Editorial Landing Page (`/` when signed out), Interactive First-Run Onboarding (`/welcome`), Hybrid Workspace (`/` when signed in), Analytics Dashboard, Document Vault (Grid/List toggle, live status polling, multi-select bulk deletion), Document Detail Preview/Summarize/Reprocess, Saved Searches, Citation-Linked Chat, Feedback, and Admin Consoles.
-- **Dual-Theme Design System:** Archival Warm Paper Light Mode (`#F7F4EE`) and Charcoal Navy Dark Mode (`#0F141B`) persisted under `localStorage` (`docuwise-theme`) with reduced-motion support.
-- **Multi-Format Ingestion & Bilingual OCR:** Accepts PDF, DOCX, TXT, JPEG, and PNG files up to `50 MB`; applies 3-variant grayscale-preserving Tesseract 5 (`hin+eng`) OCR across scanned/image pages and propagates `ocr_quality_warning` flags when average confidence falls below `70%`.
-- **Two-Stage Hybrid Search:** Supports Keyword (Unicode/identifier-aware `BM25Okapi`), Semantic (`BAAI/bge-small-en-v1.5` in Qdrant), and Hybrid modes fused via Reciprocal Rank Fusion (`RRF`, `k=60`), scoped Damerau-Levenshtein spelling tolerance, pure/strict identifier BM25 confirmation, category/`fileType`/`dateFrom`–`dateTo` filters, `>=100`-candidate pagination pool, and graceful CrossEncoder fallback.
-- **Time-Aware Grounded RAG & Summarization:** Resolves authoritative server IANA `timeContext` and an up-to-`2,000`-document upload catalog (`uploaded_local_date`), supports clarification rounds, links answers via clickable page citation cards, defers database persistence on upstream LLM errors (`504`/`503`/`502`), and guarantees deterministic same-millisecond turn ordering (`{ createdAt: 1, _id: 1 }`).
-- **Security, RBAC & Atomic Governance:** JWT (`15m` access / `7d` refresh rotation), `bcryptjs` (cost 12), Joi `.unknown(false)` + Pydantic `extra="forbid"`, Helmet + tiered IP rate limiting, uniform `404` anti-enumeration across owned resources, fail-closed `X-Internal-API-Key` HMAC authentication, single-document retryable AI/disk cleanup (`UPLOAD_DIR` containment), lease-locked admin bulk user cascade deletion (`admin_deletion_locks`), deduplicated notifications, and PII-sanitized feedback triage.
+- **Workspace & UX:** Landing page, guided onboarding, hybrid workspace, analytics dashboard, and grid/list document vault with live polling.
+- **Dual-Theme UI:** Warm archival light (`#F7F4EE`) and charcoal navy dark (`#0F141B`) modes persisted across sessions.
+- **Multi-Format OCR:** PDF, DOCX, TXT, JPEG, and PNG ingestion (up to 50 MB) with bilingual English/Hindi Tesseract 5 OCR and quality warnings.
+- **Hybrid Search:** Keyword (`BM25Okapi`), Semantic (`Qdrant`), and RRF-fused retrieval with filters, saved searches, and spelling tolerance.
+- **Time-Aware RAG Chat:** Server-time temporal reasoning, upload-date catalog discovery, clickable page citations, and error-safe persistence.
+- **Security & Admin:** JWT refresh rotation, RBAC, strict owner isolation (`404` anti-enumeration), HMAC AI auth, and atomic cascade deletion.
 
 ---
 
