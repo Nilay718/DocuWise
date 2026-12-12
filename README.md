@@ -24,37 +24,30 @@ It is built as a three-tier application: a React frontend, a Node.js/Express API
 DocuWise separates user-facing API control from AI computation. Browser traffic communicates strictly with the **Express API Gateway**, while the **FastAPI AI Service** stays internal-only behind a shared `X-Internal-API-Key` header.
 
 ```mermaid
-flowchart TB
-    Client["React + Vite SPA (:5173)"]
+flowchart LR
+    Client["React + Vite<br/>(:5173)"]
+    Express["Express Gateway<br/>(:5000 · JWT & RBAC)"]
 
-    subgraph Backend["Gateway & Persistence"]
-        Express["Express API Gateway (:5000)<br/>JWT Auth, RBAC & Scoping"]
-        Mongo[("MongoDB<br/>Users, Docs, Chats, Feedback")]
-        Disk[("Local Storage<br/>server/uploads")]
-    end
+    Mongo[("MongoDB<br/>Users, Docs, Chats")]
+    Disk[("Disk Uploads<br/>server/uploads")]
+    FastAPI["FastAPI AI Service (:8000)<br/>OCR · Chunking · Search · RAG"]
 
-    subgraph AI["AI Microservice (FastAPI :8000)"]
-        Extract["Ingestion & Bilingual OCR<br/>PyMuPDF, DOCX, Tesseract (hin+eng)"]
-        Index["Hybrid Retrieval Engine<br/>FastEmbed + Qdrant + BM25 + RRF"]
-        RAG["RAG & Summarization<br/>Context Budget, Citations & Guards"]
-    end
-
-    LLM["LLM Provider<br/>Gemini 2.0 Flash / Groq / Ollama"]
+    Qdrant[("Qdrant + RAM BM25<br/>FastEmbed 384-d · RRF")]
+    LLM["LLM Provider<br/>Gemini 2.0 / Groq / Ollama"]
 
     Client -->|"REST / Multipart + JWT"| Express
-    Express -->|"Metadata, History & Locks"| Mongo
-    Express -->|"Save / Delete Uploads"| Disk
-    Express -->|"Internal HTTP + X-Internal-API-Key"| AI
-    Disk -.->|"Reads file_path during ingestion"| Extract
-    Extract --> Index
-    Index <-->|"Top Ranked Chunks"| RAG
-    RAG -->|"Grounded Prompts"| LLM
+    Express -->|"Metadata & Chats"| Mongo
+    Express -->|"Save / Delete"| Disk
+    Express -->|"X-Internal-API-Key"| FastAPI
+    Disk -.->|"file_path"| FastAPI
+    FastAPI <-->|"Index & Retrieve"| Qdrant
+    FastAPI -->|"Grounded Prompts"| LLM
 ```
 
 **Core Runtime Flows:**
 
 - **Security & Scoping Boundary:** Express validates JWTs, checks document ownership in MongoDB, and passes only scoped `allowed_document_ids` to FastAPI—never exposing the AI service directly to clients.
-- **Async Ingestion Pipeline:** Uploads save to `server/uploads` and create a `pending` MongoDB record first, then run asynchronously through text extraction/OCR, chunking, FastEmbed vector storage in Qdrant, and RAM BM25 indexing.
+- **Async Ingestion & Hybrid Search:** Uploads save to `server/uploads` and create a `pending` MongoDB record first, then run asynchronously through text extraction/`hin+eng` OCR, chunking, FastEmbed vector storage in Qdrant, and RAM BM25 indexing fused with RRF at query time.
 - **Startup & Deletion Sync:** FastAPI automatically rebuilds its in-memory BM25 index from persisted Qdrant payloads on startup. Document and account deletions coordinate cleanup across MongoDB, disk uploads, Qdrant, and BM25.
 
 ---
