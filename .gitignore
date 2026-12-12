@@ -1,0 +1,82 @@
+# Dependencies
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+
+# Environment files
+.env
+.env.*
+!.env.example
+!client/.env.example
+!server/.env.example
+!ai-service/.env.example
+*.backup
+
+# Build outputs
+dist/
+client/dist/
+client/build/
+server/dist/
+*.egg-info/
+
+# IDE & Lint/Test caches
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.eslintcache
+.pytest_cache/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Uploads (keep directory, ignore files)
+server/uploads/*
+!server/uploads/.gitkeep
+/uploads/
+
+# Vector database & runtime DB files
+ai-service/qdrant_data/
+ai-service/chroma_data/
+ai-service/bm25_data/
+*.sqlite
+*.sqlite3
+*.db
+*.ejson
+
+# Keys & backups
+*.pem
+*.key
+backups/
+docs/*_backup*
+docs/*.docx
+docs/DocuWise_Progress_Report.pdf
+docs/DocuWise_Technical_Report.pdf
+docs/DocuWise_Guide_Meeting_Presentation_Guide.*
+
+# Temporary OCR & privacy-excluded test assets
+ai-service/ocr_detailed_comparison.txt
+ai-service/ocr_test_out.txt
+ai-service/test_fixtures/handwritten_declaration.jpeg
+ai-service/tessdata/osd.traineddata
+
+# Test coverage
+coverage/
+.nyc_output/
+htmlcov/
+
+# Misc
+*.bak
+*.tmp
+.cache/
+unslop/ 

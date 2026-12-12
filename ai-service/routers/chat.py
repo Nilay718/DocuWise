@@ -1,0 +1,120 @@
+from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
+from models.schemas import (
+    ChatRequest, ChatResponse, Source,
+    SummarizeRequest, SummarizeResponse
+)
+from services.rag_service import RAGService
+from services.summarization_service import SummarizationService
+from utils.logger import get_logger
+from utils.internal_auth import verify_internal_api_key
+
+router = APIRouter(
+    prefix="/chat",
+    tags=["chat"],
+    dependencies=[Depends(verify_internal_api_key)]
+)
+logger = get_logger(__name__)
+
+rag_service = RAGService()
+summarization_service = SummarizationService()
+
+@router.post("", response_model=ChatResponse)
+async def chat(request: ChatRequest):
+    """Answer a question using RAG."""
+    try:
+        catalog_payload = (
+            [item.model_dump() for item in request.document_catalog]
+            if request.document_catalog else None
+        )
+        time_ctx_payload = (
+            request.time_context.model_dump()
+            if request.time_context else None
+        )
+        result = await rag_service.answer(
+            question=request.question,
+            allowed_document_ids=request.allowed_document_ids,
+            chat_history=request.chat_history,
+            pending_clarification=request.pending_clarification,
+            document_catalog=catalog_payload,
+            time_context=time_ctx_payload,
+        )
+
+        if result.get('error_code') or result.get('error'):
+            status_code = int(result.get('error_status') or 503)
+            safe_error = result.get('error') or "Unable to process your question right now. Please try again."
+            return JSONResponse(
+                status_code=status_code,
+                content=ChatResponse(
+                    success=False,
+                    answer="",
+                    sources=[],
+                    has_sufficient_context=False,
+                    response_time_ms=result.get('response_time_ms', 0),
+                    error=safe_error,
+                    error_code=result.get('error_code') or "AI_PROCESSING_ERROR",
+                    retryable=bool(result.get('retryable', True)),
+                ).model_dump(),
+            )
+        
+        sources = [Source(**s) for s in result.get('sources', [])]
+        
+        return ChatResponse(
+            success=True,
+            answer=result['answer'],
+            sources=sources,
+            has_sufficient_context=result.get('has_sufficient_context', False),
+            needs_clarification=result.get('needs_clarification', False),
+            clarification_candidates=result.get('clarification_candidates', []),
+            pending_clarification=result.get('pending_clarification'),
+            response_time_ms=result.get('response_time_ms', 0)
+        )
+    except Exception as e:
+        logger.error(f"Chat failed: {e}", exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content=ChatResponse(
+                success=False,
+                answer="",
+                sources=[],
+                has_sufficient_context=False,
+                error="Unable to process your question right now. Please try again.",
+                error_code="AI_PROCESSING_ERROR",
+                retryable=True,
+            ).model_dump(),
+        )
+
+@router.post("/summarize", response_model=SummarizeResponse)
+async def summarize(request: SummarizeRequest):
+    """Summarize a document."""
+    try:
+        summary_result = await summarization_service.summarize(
+            text=request.text,
+            max_length=request.max_length or 500,
+            title=request.title,
+            ocr_confidence=request.ocr_confidence,
+            ocr_quality_warning=request.ocr_quality_warning
+        )
+        
+        key_points = await summarization_service.extract_key_points(
+            text=request.text,
+            title=request.title,
+            ocr_quality_warning=request.ocr_quality_warning
+        )
+        
+        return SummarizeResponse(
+            success=True,
+            summary=summary_result.get('summary', ''),
+            key_points=key_points
+        )
+    except Exception as e:
+        logger.error(f"Summarize failed: {e}", exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content=SummarizeResponse(
+                success=False,
+                summary='',
+                key_points=[],
+                error="Unable to summarize document right now. Please try again."
+            ).model_dump(),
+        )
