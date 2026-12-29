@@ -237,11 +237,3 @@ python test_phase2a_regression.py
 
 Maintained as a portfolio project by **Nilay Ranjan** ([github.com/Nilay718/DocuWise](https://github.com/Nilay718/DocuWise)).
 
-Originally built as a B.Tech CSE Major Project (Group 15) at **Kamla Nehru Institute of Technology (KNIT), Sultanpur** (AKTU, Lucknow):
-
-- **Nilay Ranjan** — System architecture, time-aware RAG & citation pipeline, regression testing, and release maintenance
-- **Rohit Kumar** — Express API gateway, MongoDB data models, async ingestion lifecycle, JWT auth, and internal API security
-- **Medini Gupta** — Document parsing, English/Hindi OCR preprocessing, FastEmbed vector indexing, and Qdrant integration
-- **Vishal Kumar** — BM25 lexical search, RRF hybrid ranking, search filters, and user workflows
-
-Academic guidance by **Prof. Abhay Kr. Agarwal** and **Prof. Shubham**, Department of Computer Science & Engineering, KNIT Sultanpur.
