@@ -123,7 +123,6 @@ jobs:
       QDRANT_MODE: local
       OCR_LANGUAGES: hin+eng
       OCR_VALIDATE_ON_STARTUP: "true"
-      FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed_cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -155,6 +154,7 @@ jobs:
         shell: bash
         env:
           TESSDATA_PREFIX: ${{ github.workspace }}/ai-service/tessdata
+          FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed_cache
         run: |
           set -euo pipefail
           suites=(
@@ -179,6 +179,7 @@ jobs:
       - name: Run BGE-calibrated search regression suite
         env:
           TESSDATA_PREFIX: ${{ github.workspace }}/ai-service/tessdata
+          FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed_cache
           EMBEDDING_MODEL: BAAI/bge-small-en-v1.5
           SEMANTIC_SCORE_THRESHOLD: "0.64"
         run: python ai-service/test_search_regression.py
