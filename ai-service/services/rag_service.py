@@ -397,7 +397,7 @@ class RAGService:
                     query_embedding=query_embedding,
                     allowed_document_ids=effective_allowed_ids,
                     owner_id=owner_id,
-                    top_k=15,
+                    top_k=25,
                     score_threshold=settings.SEMANTIC_SCORE_THRESHOLD
                 )
 
@@ -405,7 +405,14 @@ class RAGService:
                     query=scoped_query if matched_filename_docs else retrieval_query,
                     allowed_document_ids=effective_allowed_ids,
                     owner_id=owner_id,
-                    top_k=15
+                    top_k=25
+                )
+
+                semantic_results = self._filter_owned_chunks(
+                    semantic_results, owner_id=owner_id, allowed_set=allowed_set, catalog_by_id=catalog_by_id
+                )
+                bm25_results = self._filter_owned_chunks(
+                    bm25_results, owner_id=owner_id, allowed_set=allowed_set, catalog_by_id=catalog_by_id
                 )
 
                 # Near-match identifier/handle clarification before falling back or abstaining
@@ -461,6 +468,19 @@ class RAGService:
                 else:
                     raw_results = semantic_results or bm25_results
 
+                if not identifier_tokens and raw_results:
+                    raw_results = self._expand_entity_document_candidates(
+                        query=scoped_query if matched_filename_docs else retrieval_query,
+                        raw_results=raw_results,
+                        scoped_catalog=scoped_catalog,
+                        allowed_set=allowed_set,
+                        catalog_by_id=catalog_by_id,
+                        owner_id=owner_id,
+                    )
+                raw_results = self._filter_owned_chunks(
+                    raw_results, owner_id=owner_id, allowed_set=allowed_set, catalog_by_id=catalog_by_id
+                )
+
                 # Zero-hit conceptual fallback via catalog discovery (skipped for identifier queries)
                 if not raw_results and not identifier_tokens and not clarification_resolved and scoped_catalog:
                     matched_doc_ids = await self._discover_matching_documents(
@@ -491,13 +511,18 @@ class RAGService:
                             'response_time_ms': int((time.time() - start_time) * 1000)
                         }
 
-                    # Step 3: Rerank using cross-encoder (if available; falls back cleanly otherwise)
-                    reranked = await asyncio.to_thread(
+                    # Step 3: Rerank using cross-encoder or deterministic evidence-aware fallback, then enforce diversity
+                    rerank_pool = await asyncio.to_thread(
                         self.reranker.rerank,
                         query=retrieval_query,
                         candidates=raw_results,
-                        top_n=5  # Use top 5 for context
+                        top_n=10 if len(raw_results) > 5 else 5,
                     )
+                    reranked = self._select_diverse_chunks(rerank_pool, limit=5, max_per_doc=2)
+
+            reranked = self._filter_owned_chunks(
+                reranked, owner_id=owner_id, allowed_set=allowed_set, catalog_by_id=catalog_by_id
+            )
 
             if not reranked:
                 return {
@@ -510,18 +535,16 @@ class RAGService:
                     'response_time_ms': int((time.time() - start_time) * 1000)
                 }
 
-            for chunk in reranked:
-                doc_id = str(chunk.get('document_id') or '')
-                if not chunk.get('document_title') and doc_id in catalog_by_id:
-                    chunk['document_title'] = catalog_by_id[doc_id]['title']
-
             is_multi_doc = discovery_used and (
                 discovery_intent == 'multi_doc_summary'
                 or len({str(c.get('document_id') or '') for c in reranked}) > 1
             )
 
-            # Step 4: Build context
-            context = self.build_context(reranked, catalog_by_id=catalog_by_id)
+            # Step 4: Build context with same-document identity anchors where page 1/chunk 0 is omitted
+            doc_anchors = self._collect_doc_anchors(
+                reranked, owner_id=owner_id, allowed_set=allowed_set
+            )
+            context = self.build_context(reranked, catalog_by_id=catalog_by_id, doc_anchors=doc_anchors)
 
             # Step 5: Build prompt with chat history and time context
             prompt = self.build_prompt(
@@ -573,8 +596,22 @@ class RAGService:
                 has_sufficient_context=has_context,
             )
             if has_context and aligned_indices:
-                sources = self.build_sources([reranked[idx - 1] for idx in aligned_indices])
-                if not self._verify_citation_alignment(final_answer, sources):
+                kept_pages = {
+                    (str(reranked[idx - 1].get('document_id') or ''), reranked[idx - 1].get('page_number'))
+                    for idx in aligned_indices
+                }
+                aligned_chunks = [reranked[idx - 1] for idx in aligned_indices]
+                verification_chunks = [
+                    reranked[idx - 1]
+                    for idx in cited_indices
+                    if (str(reranked[idx - 1].get('document_id') or ''), reranked[idx - 1].get('page_number')) in kept_pages
+                ]
+                sources = self.build_sources(
+                    aligned_chunks,
+                    query=question,
+                    answer_text=final_answer,
+                )
+                if not self._verify_citation_alignment(final_answer, sources, cited_chunks=verification_chunks):
                     has_context = False
                     sources = []
                     final_answer = self._DEFAULT_ABSTENTION_ANSWER
@@ -648,7 +685,198 @@ class RAGService:
             "Unable to process your question right now. Please try again.",
         )
     
-    def build_context(self, chunks: list[dict], catalog_by_id: dict = None) -> str:
+    @staticmethod
+    def _filter_owned_chunks(
+        chunks: list[dict],
+        owner_id: str | None = None,
+        allowed_set: set[str] | None = None,
+        catalog_by_id: dict[str, dict] | None = None,
+    ) -> list[dict]:
+        """Enforce immutable owner/document identity and bind document_title strictly from owner catalog."""
+        if not chunks:
+            return []
+        target_owner = str(owner_id).strip() if owner_id else None
+        filtered: list[dict] = []
+        for ch in chunks:
+            if not isinstance(ch, dict):
+                continue
+            doc_id = str(ch.get('document_id') or '').strip()
+            text = ch.get('text') or ''
+            if not doc_id or not text.strip():
+                continue
+            if allowed_set is not None and doc_id not in allowed_set:
+                continue
+            ch_owner = ch.get('owner_id')
+            if target_owner is not None and ch_owner is not None and str(ch_owner).strip() != target_owner:
+                continue
+            c_copy = ch.copy()
+            if catalog_by_id and doc_id in catalog_by_id:
+                c_copy['document_title'] = catalog_by_id[doc_id]['title']
+            elif not c_copy.get('document_title'):
+                meta_title = (c_copy.get('metadata') or {}).get('title')
+                if meta_title:
+                    c_copy['document_title'] = meta_title
+            filtered.append(c_copy)
+        return filtered
+
+    def _expand_entity_document_candidates(
+        self,
+        query: str,
+        raw_results: list[dict],
+        scoped_catalog: list[dict],
+        allowed_set: set[str] | None,
+        catalog_by_id: dict[str, dict],
+        owner_id: str | None = None,
+    ) -> list[dict]:
+        """Bridge entity/title matches to factual chunks inside the same document (e.g. name in header, CGPA in footer)."""
+        stopwords = set(self.bm25_service._STOPWORDS)
+        meaningful_terms = [
+            t for t in self.bm25_service._tokenize(query)
+            if t not in stopwords and len(t) >= 2
+        ]
+        if not meaningful_terms:
+            return raw_results
+
+        candidate_doc_ids: list[str] = []
+        # 1. Check catalog titles/filenames/keywords/summaries for entity/subject overlap
+        for item in (scoped_catalog or []):
+            doc_id = item.get('document_id')
+            if not doc_id:
+                continue
+            profile = self._format_catalog_searchable_text(item)
+            profile_tokens = set(self.bm25_service._tokenize(profile))
+            if any(t in profile_tokens for t in meaningful_terms):
+                if doc_id not in candidate_doc_ids:
+                    candidate_doc_ids.append(doc_id)
+
+        # 2. Include top distinct documents already surfaced by semantic/BM25 (e.g. chunk 0 matched person name)
+        for hit in raw_results[:6]:
+            doc_id = str(hit.get('document_id') or '').strip()
+            if doc_id and doc_id not in candidate_doc_ids:
+                candidate_doc_ids.append(doc_id)
+            if len(candidate_doc_ids) >= 5:
+                break
+
+        if not candidate_doc_ids:
+            return raw_results
+
+        # Search scoped to those candidate documents using both full query and non-entity/metric terms
+        sub_queries = [query]
+        # Strip terms that matched catalog titles/filenames so factual field terms (e.g. 'cgpa') aren't drowned out
+        title_tokens: set[str] = set()
+        for doc_id in candidate_doc_ids:
+            item = catalog_by_id.get(doc_id)
+            if item:
+                title_tokens.update(self.bm25_service._tokenize(item.get('title') or ''))
+                title_tokens.update(self.bm25_service._tokenize(item.get('filename') or ''))
+        focused_terms = [t for t in meaningful_terms if t not in title_tokens]
+        if focused_terms and focused_terms != meaningful_terms:
+            sub_queries.append(" ".join(focused_terms))
+
+        extra_hits: list[dict] = []
+        for sq in sub_queries:
+            scoped_hits = self.bm25_service.search(
+                query=sq,
+                allowed_document_ids=candidate_doc_ids[:5],
+                owner_id=owner_id,
+                top_k=6,
+            )
+            extra_hits.extend(scoped_hits)
+
+        extra_hits = self._filter_owned_chunks(
+            extra_hits, owner_id=owner_id, allowed_set=allowed_set, catalog_by_id=catalog_by_id
+        )
+        if not extra_hits:
+            return raw_results
+
+        merged: list[dict] = []
+        seen_keys: set[tuple[str, int]] = set()
+        for ch in raw_results:
+            key = (str(ch.get('document_id') or ''), int(ch.get('chunk_index') or 0))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                merged.append(ch)
+        for ch in extra_hits:
+            key = (str(ch.get('document_id') or ''), int(ch.get('chunk_index') or 0))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                merged.append(ch)
+        return merged
+
+    @staticmethod
+    def _select_diverse_chunks(
+        chunks: list[dict],
+        limit: int = 5,
+        max_per_doc: int = 2,
+    ) -> list[dict]:
+        """Keep top chunks while preventing one multi-page document from crowding out other matching documents."""
+        if not chunks or len(chunks) <= limit or max_per_doc <= 0:
+            return (chunks or [])[:limit]
+        selected: list[dict] = []
+        deferred: list[dict] = []
+        counts: dict[str, int] = {}
+        for ch in chunks:
+            doc_id = str(ch.get('document_id') or '')
+            if counts.get(doc_id, 0) < max_per_doc:
+                selected.append(ch)
+                counts[doc_id] = counts.get(doc_id, 0) + 1
+                if len(selected) >= limit:
+                    return selected
+            else:
+                deferred.append(ch)
+        for ch in deferred:
+            selected.append(ch)
+            if len(selected) >= limit:
+                break
+        return selected
+
+    def _collect_doc_anchors(
+        self,
+        chunks: list[dict],
+        owner_id: str | None = None,
+        allowed_set: set[str] | None = None,
+    ) -> dict[str, str]:
+        """Fetch same-document Page 1 / chunk 0 identity header when mid-document chunks appear without it."""
+        if not chunks:
+            return {}
+        docs_with_chunk0 = {
+            str(ch.get('document_id') or '')
+            for ch in chunks
+            if int(ch.get('chunk_index') or 0) == 0
+        }
+        anchors: dict[str, str] = {}
+        for ch in chunks:
+            doc_id = str(ch.get('document_id') or '').strip()
+            if not doc_id or doc_id in docs_with_chunk0 or doc_id in anchors:
+                continue
+            if allowed_set is not None and doc_id not in allowed_set:
+                continue
+            if int(ch.get('chunk_index') or 0) == 0:
+                continue
+            header_chunks = self.bm25_service.get_document_chunks(doc_id, limit=1, owner_id=owner_id)
+            if not header_chunks:
+                header_chunks = self.vector_store.get_document_chunks(doc_id, limit=1)
+                if owner_id:
+                    header_chunks = [
+                        hc for hc in header_chunks
+                        if not hc.get('owner_id') or str(hc.get('owner_id')) == str(owner_id)
+                    ]
+            if header_chunks:
+                raw_txt = (header_chunks[0].get('text') or '').strip()
+                header_lines = [ln.strip() for ln in raw_txt.splitlines() if ln.strip()][:6]
+                snippet = " | ".join(header_lines)
+                if len(snippet) > 180:
+                    snippet = snippet[:180].rsplit(' ', 1)[0].strip() + "..."
+                if snippet:
+                    anchors[doc_id] = snippet
+        return anchors
+
+    def build_context(
+        self,
+        chunks: list[dict],
+        catalog_by_id: dict = None,
+        doc_anchors: dict[str, str] = None,
+    ) -> str:
         """Build context string from retrieved chunks."""
         if not chunks:
             return ""
@@ -673,15 +901,20 @@ class RAGService:
             if has_ocr_warning:
                 header += " | OCR WARNING: Low-Confidence / Unreliable OCR Extraction"
             header += "]"
+
+            anchor_note = ""
+            anchor_val = (doc_anchors or {}).get(str(doc_id))
+            if anchor_val and int(chunk.get('chunk_index') or 0) > 0:
+                anchor_note = f"\n[Document Header Reference (p. 1 of this same document): {anchor_val}]"
             
             if has_ocr_warning:
                 context_parts.append(
-                    f"{header}\n"
+                    f"{header}{anchor_note}\n"
                     f"[NOTE: This source was extracted via low-confidence OCR and may contain errors, corruption, or hallucinations. Do NOT treat it as verified factual evidence.]\n"
                     f"{text}"
                 )
             else:
-                context_parts.append(f"{header}\n{text}")
+                context_parts.append(f"{header}{anchor_note}\n{text}")
         
         return "\n\n---\n\n".join(context_parts)
 
@@ -1543,7 +1776,10 @@ Result:"""
 
 Rules:
 - Only state facts directly supported by the provided context.
-- Cite the exact supporting source tag inline after each factual claim using bracketed tags such as [Source 1] or [Source 2].
+- Strict Person/Entity Attribution: Attribute a fact ONLY to the person explicitly named in that same document's [Source N] text or its [Document Header Reference] / Title. NEVER invent, guess, or reconstruct a person's name from fragmented or truncated words, state/region names (e.g., PRADESH / ADESH), cities, or institutions.
+- Strict Field Label, Scale & Unit Preservation: Always preserve the exact field label, scale, and unit from the source text (for example, 'CGPA: 7.31/10' vs 'Aggregate Marks in %: 7.3 %' vs '83.2 %'). NEVER substitute, relabel, or convert a percentage ('%') value as CGPA, NEVER substitute a CGPA for a percentage, and clearly distinguish different academic levels (10th, 12th, Degree/B.Tech) and source documents.
+- Explicit Evidence for Numbers: If a requested numerical field (such as CGPA, percentage, score, or amount) is NOT explicitly stated in the provided sources, abstain clearly instead of substituting a different metric or guessing.
+- Cite ONLY the exact supporting source tag inline after each factual claim using bracketed tags such as [Source 1] or [Source 2]. Never cite an identity-only page together with a data page as if multiple independent documents or pages supported that value.
 - Use Current Date & Time below to interpret relative date references (such as today, yesterday, tomorrow, or whether a date mentioned in a document is in the past or upcoming). Distinguish a document's upload date from dates mentioned inside its content.
 - Distinguish government-issued identity cards (Aadhaar, PAN, Passport, Voter ID, Driving License) from government-issued certificates (domicile, residence, caste, income, birth certificates). If the user asks about a government ID or identity card and the provided sources contain only a domicile, residence, caste, or income certificate, explicitly state that no government identity card was found; you may mention the related certificate only as a separate certificate with its [Source N] citation, and MUST NOT present or classify it as an identity card.
 - If the context only partially answers the question, answer ONLY the supported portion with [Source N] citations, and clearly identify what information is missing from the uploaded documents.{clarification_rule}{multi_doc_rule}
@@ -1565,16 +1801,211 @@ Answer:"""
         
         return prompt
     
-    def build_sources(self, chunks: list[dict]) -> list[dict]:
-        """Build source reference list from reranked chunks."""
+    _SNIPPET_GENERIC_TERMS = frozenset({
+        "based", "provided", "document", "documents", "source", "sources",
+        "stated", "follows", "following", "mentioned", "details", "report",
+        "reports", "uploaded", "information", "inform", "regarding", "value",
+    })
+
+    @classmethod
+    def _extract_evidence_terms(cls, text: str) -> list[str]:
+        """Extract meaningful keywords from query or citing sentences for snippet anchoring."""
+        if not text:
+            return []
+        stopwords = BM25Service._STOPWORDS | cls._SNIPPET_GENERIC_TERMS
+        seen: set[str] = set()
+        terms: list[str] = []
+        for raw_tok in re.findall(r"[a-zA-Z0-9]+(?:[./-][a-zA-Z0-9]+)*", text.lower()):
+            tok = raw_tok.strip(".-/")
+            if len(tok) < 3 or tok in stopwords or tok.isdigit():
+                continue
+            if tok not in seen:
+                seen.add(tok)
+                terms.append(tok)
+        return terms
+
+    @classmethod
+    def _find_metric_spans(cls, text: str, metric: str) -> list[tuple[int, int, bool]]:
+        """Find exact unit-matched or bounded bare-number spans of a metric in normalized text."""
+        if not text or not metric:
+            return []
+        if "/" in metric:
+            parts = metric.split("/", 1)
+            unit_pat = rf"(?<!\d){re.escape(parts[0])}\s*/\s*{re.escape(parts[1])}(?!\d)"
+        elif metric.endswith("%"):
+            num = metric[:-1]
+            unit_pat = rf"(?<!\d){re.escape(num)}\s*%"
+        else:
+            unit_pat = rf"(?<!\d){re.escape(metric)}(?![\d.])"
+
+        exact_spans = [(m.start(), m.end(), True) for m in re.finditer(unit_pat, text)]
+        if exact_spans:
+            return exact_spans
+
+        bare = re.sub(r"(?:%|/\d+(?:\.\d+)?)$", "", metric)
+        if not bare or (bare.isdigit() and len(bare) < 2):
+            return []
+        bare_pat = rf"(?<!\d){re.escape(bare)}(?![\d.])"
+        return [(m.start(), m.end(), False) for m in re.finditer(bare_pat, text)]
+
+    @classmethod
+    def _snap_snippet_window(cls, norm_text: str, start: int, end: int) -> str:
+        """Snap a character slice to word boundaries and add ellipses when truncated."""
+        n = len(norm_text)
+        start = max(0, min(start, n))
+        end = max(start, min(end, n))
+
+        if start > 0 and start < n and not norm_text[start - 1].isspace() and not norm_text[start].isspace():
+            next_sp = norm_text.find(" ", start)
+            if next_sp != -1 and next_sp < end:
+                start = next_sp + 1
+        while start < end and norm_text[start].isspace():
+            start += 1
+
+        if end < n and end > start and not norm_text[end - 1].isspace() and not norm_text[end].isspace():
+            prev_sp = norm_text.rfind(" ", start, end)
+            if prev_sp > start + 20:
+                end = prev_sp
+        while end > start and norm_text[end - 1].isspace():
+            end -= 1
+
+        snippet = norm_text[start:end].strip()
+        if start > 0:
+            snippet = snippet.lstrip("/|•-–:;,. ")
+            snippet = "..." + snippet
+        if end < n:
+            snippet = snippet + "..."
+        return snippet
+
+    @classmethod
+    def _extract_ordered_metric_tokens(cls, text: str) -> list[str]:
+        """Extract metric tokens in order of first appearance for primary-claim snippet anchoring."""
+        if not text:
+            return []
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for m in re.finditer(r"\b\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?|\s*%)\b|\b\d+\.\d+\b", text):
+            raw = re.sub(r"\s+", "", m.group(0))
+            if raw not in seen:
+                seen.add(raw)
+                ordered.append(raw)
+        return ordered
+
+    @classmethod
+    def _extract_evidence_snippet(
+        cls,
+        chunk_text: str,
+        query: str = "",
+        citing_text: str = "",
+        max_len: int = 190,
+    ) -> str:
+        """Center the citation preview snippet around the specific evidence supporting the answer."""
+        if not chunk_text:
+            return ""
+        collapsed = re.sub(r"[ \t]*\n+[ \t]*", " ", chunk_text)
+        norm_text = re.sub(r" {2,}", " ", collapsed).strip()
+        if len(norm_text) <= max_len:
+            return norm_text
+
+        citing_metrics = cls._extract_ordered_metric_tokens(citing_text)
+        if not citing_metrics:
+            citing_metrics = cls._extract_ordered_metric_tokens(query)
+        evidence_terms = cls._extract_evidence_terms(f"{citing_text} {query}")
+        lower_text = norm_text.lower()
+
+        # Priority 1: Anchor on exact metric values asserted in the citing sentence(s)
+        if citing_metrics:
+            best_score = -1.0
+            best_span: tuple[int, int] | None = None
+            for metric_rank, metric in enumerate(citing_metrics):
+                for m_start, m_end, is_exact_unit in cls._find_metric_spans(norm_text, metric):
+                    ctx_start = max(0, m_start - 140)
+                    ctx_end = min(len(norm_text), m_end + 50)
+                    ctx_lower = lower_text[ctx_start:ctx_end]
+                    term_hits = sum(1 for t in evidence_terms if t in ctx_lower)
+                    primary_bonus = 10.0 / (metric_rank + 1)
+                    score = (5.0 if is_exact_unit else 2.0) + term_hits * 1.5 + primary_bonus
+                    # Prefer occurrences preceded by label words close to the metric
+                    near_before = lower_text[max(0, m_start - 90):m_start]
+                    if any(lbl in near_before for lbl in ("cgpa", "aggregate marks", "marks in %", "percentile", "gpa")):
+                        score += 2.0
+                    if score > best_score:
+                        best_score = score
+                        best_span = (m_start, m_end)
+
+            if best_span is not None:
+                m_start, m_end = best_span
+                lead = min(80, max_len - max(40, (m_end - m_start) + 25))
+                win_start = max(0, m_start - lead)
+                win_end = min(len(norm_text), max(m_end + 40, win_start + max_len))
+                if win_end - win_start > max_len:
+                    win_end = min(len(norm_text), max(m_end + 25, win_start + max_len))
+                    if win_end - win_start > max_len:
+                        win_start = max(0, win_end - max_len)
+                return cls._snap_snippet_window(norm_text, win_start, win_end)
+
+        # Priority 2: Density-based window around meaningful citing/query terms
+        if evidence_terms:
+            candidate_positions: list[int] = []
+            for term in evidence_terms:
+                idx = lower_text.find(term)
+                while idx != -1:
+                    candidate_positions.append(idx)
+                    idx = lower_text.find(term, idx + len(term))
+            if candidate_positions:
+                best_win_score = -1.0
+                best_win_start = 0
+                for pos in sorted(set(candidate_positions)):
+                    w_start = max(0, pos - 45)
+                    w_end = min(len(norm_text), w_start + max_len)
+                    if w_end - w_start < max_len and w_start > 0:
+                        w_start = max(0, w_end - max_len)
+                    window_low = lower_text[w_start:w_end]
+                    distinct_hits = sum(1 for t in evidence_terms if t in window_low)
+                    total_hits = sum(window_low.count(t) for t in evidence_terms)
+                    win_score = distinct_hits * 3.0 + min(total_hits, 6) * 0.4
+                    if win_score > best_win_score:
+                        best_win_score = win_score
+                        best_win_start = w_start
+                if best_win_score >= 3.0:
+                    return cls._snap_snippet_window(
+                        norm_text, best_win_start, min(len(norm_text), best_win_start + max_len)
+                    )
+
+        return cls._snap_snippet_window(norm_text, 0, max_len)
+
+    def build_sources(
+        self,
+        chunks: list[dict],
+        query: str = "",
+        answer_text: str = "",
+    ) -> list[dict]:
+        """Build source reference list from reranked chunks with evidence-centered snippets."""
+        citing_sentences_by_source: dict[int, list[str]] = {}
+        if answer_text:
+            for sent in re.split(r"(?<=[.!?])\s+|\n+", answer_text):
+                sent_clean = sent.strip()
+                if not sent_clean:
+                    continue
+                for match in self._BRACKET_SOURCE_RE.finditer(sent_clean):
+                    for num_str in re.findall(r"\d+", match.group(0)):
+                        src_num = int(num_str)
+                        citing_sentences_by_source.setdefault(src_num, []).append(sent_clean)
+
         sources = []
-        for chunk in chunks:
+        for idx, chunk in enumerate(chunks, start=1):
             meta = chunk.get('metadata', {})
+            citing_text = " ".join(citing_sentences_by_source.get(idx, []))
+            snippet = self._extract_evidence_snippet(
+                chunk.get('text', ''),
+                query=query,
+                citing_text=citing_text,
+            )
             sources.append({
                 'document_id': chunk.get('document_id', ''),
                 'document_title': chunk.get('document_title', meta.get('title', 'Document')),
                 'page_number': chunk.get('page_number'),
-                'chunk_text': (chunk.get('text', '')[:200] + '...') if len(chunk.get('text', '')) > 200 else chunk.get('text', ''),
+                'chunk_text': snippet,
                 'relevance_score': chunk.get('reranker_score', chunk.get('relevance_score', chunk.get('score', 0.0))),
                 'ocr_quality_warning': meta.get('ocr_quality_warning', False)
             })
@@ -1772,6 +2203,142 @@ Answer:"""
                 return True
         return False
 
+    @staticmethod
+    def _extract_metric_tokens(text: str) -> set[str]:
+        """Extract decimal, slash-ratio, and percentage metric tokens for strict factual grounding checks."""
+        if not text:
+            return set()
+        tokens = set()
+        for m in re.finditer(r"\b\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?|\s*%)\b|\b\d+\.\d+\b", text):
+            raw = re.sub(r"\s+", "", m.group(0))
+            tokens.add(raw)
+        return tokens
+
+    @classmethod
+    def _deduplicate_and_prune_citations(
+        cls,
+        filtered_text: str,
+        cited_indices: list[int],
+        reranked_chunks: list[dict],
+    ) -> tuple[list[int], dict[int, int]]:
+        """Deduplicate same-(document_id, page_number) citations and prune non-supporting same-doc pages."""
+        if not cited_indices:
+            return [], {}
+
+        # Step 1: Deduplicate identical (document_id, page_number) entries, choosing the
+        # chunk on that page that best contains the citing sentence's metrics and evidence terms.
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", filtered_text) if s.strip()]
+        dp_groups: dict[tuple[str, object], list[int]] = {}
+        dp_order: list[tuple[str, object]] = []
+        for idx in cited_indices:
+            ch = reranked_chunks[idx - 1]
+            dp_key = (str(ch.get('document_id') or ''), ch.get('page_number'))
+            if dp_key not in dp_groups:
+                dp_order.append(dp_key)
+                dp_groups[dp_key] = []
+            dp_groups[dp_key].append(idx)
+
+        kept_indices: list[int] = []
+        raw_remap: dict[int, int] = {}
+        for dp_key in dp_order:
+            group_idxs = dp_groups[dp_key]
+            best_idx = group_idxs[0]
+            if len(group_idxs) > 1 and sentences:
+                group_set = set(group_idxs)
+                citing_sents = []
+                for sent in sentences:
+                    cited_here = {
+                        int(n)
+                        for m in cls._BRACKET_SOURCE_RE.finditer(sent)
+                        for n in re.findall(r"\d+", m.group(0))
+                    }
+                    if cited_here & group_set:
+                        citing_sents.append(sent)
+                citing_joined = " ".join(citing_sents)
+                asserted_metrics = cls._extract_metric_tokens(citing_joined)
+                ev_terms = cls._extract_evidence_terms(citing_joined)
+                best_score = -1.0
+                for cand_idx in group_idxs:
+                    cand_text = reranked_chunks[cand_idx - 1].get('text') or ''
+                    cand_low = cand_text.lower()
+                    metric_score = sum(
+                        6.0 if any(ex for _, _, ex in cls._find_metric_spans(cand_text, m))
+                        else (2.0 if cls._find_metric_spans(cand_text, m) else 0.0)
+                        for m in asserted_metrics
+                    )
+                    term_score = sum(1.0 for t in ev_terms if t in cand_low)
+                    total = metric_score + term_score
+                    if total > best_score:
+                        best_score = total
+                        best_idx = cand_idx
+
+            kept_indices.append(best_idx)
+            for idx in group_idxs:
+                raw_remap[idx] = best_idx
+
+        if len(kept_indices) <= 1:
+            return kept_indices, raw_remap
+
+        # Step 2: Check multiple pages from the SAME document_id; keep each page only if it provides
+        # independent supporting evidence for claims citing it rather than being header-only padding.
+        docs_to_pages: dict[str, list[int]] = {}
+        for idx in kept_indices:
+            doc_id = str(reranked_chunks[idx - 1].get('document_id') or '')
+            docs_to_pages.setdefault(doc_id, []).append(idx)
+
+        multi_page_docs = {d: idxs for d, idxs in docs_to_pages.items() if len(idxs) > 1}
+        if not multi_page_docs:
+            return kept_indices, raw_remap
+
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", filtered_text) if s.strip()]
+        pruned: set[int] = set()
+        for doc_id, doc_idxs in multi_page_docs.items():
+            # Map sentences citing each page index of this doc
+            sents_for_idx: dict[int, list[str]] = {i: [] for i in doc_idxs}
+            for sent in sentences:
+                cited_in_sent = {
+                    raw_remap.get(int(n), int(n))
+                    for m in cls._BRACKET_SOURCE_RE.finditer(sent)
+                    for n in re.findall(r"\d+", m.group(0))
+                }
+                for i in doc_idxs:
+                    if i in cited_in_sent:
+                        sents_for_idx[i].append(sent)
+
+            # Determine if a cited page lacks all asserted numeric metrics from the sentences citing it
+            # while another cited page of the same document DOES hold those numeric metrics.
+            metrics_by_idx = {
+                i: cls._extract_metric_tokens(reranked_chunks[i - 1].get('text') or '')
+                for i in doc_idxs
+            }
+            plain_nums_by_idx = {
+                i: set(re.findall(r"\b\d+(?:\.\d+)?\b", reranked_chunks[i - 1].get('text') or ''))
+                for i in doc_idxs
+            }
+            for i in doc_idxs:
+                citing_sents = sents_for_idx.get(i, [])
+                if not citing_sents:
+                    continue
+                sent_text = " ".join(citing_sents)
+                asserted_metrics = cls._extract_metric_tokens(sent_text)
+                if not asserted_metrics:
+                    continue
+                i_nums = metrics_by_idx[i] | plain_nums_by_idx[i]
+                bare_asserted = {re.sub(r"[%/].*$", "", m) for m in asserted_metrics}
+                has_metric_here = any((m in i_nums or m in (reranked_chunks[i - 1].get('text') or '').replace(' ', '')) for m in bare_asserted)
+                if not has_metric_here:
+                    other_has_metric = any(
+                        j != i and j not in pruned and any(m in (plain_nums_by_idx[j] | metrics_by_idx[j]) for m in bare_asserted)
+                        for j in doc_idxs
+                    )
+                    if other_has_metric:
+                        pruned.add(i)
+
+        final_kept = [i for i in kept_indices if i not in pruned]
+        if not final_kept:
+            final_kept = kept_indices
+        return final_kept, raw_remap
+
     @classmethod
     def _sanitize_and_align_citations(
         cls,
@@ -1780,7 +2347,7 @@ Answer:"""
         reranked_chunks: list[dict],
         has_sufficient_context: bool,
     ) -> tuple[str, list[int]]:
-        """Sanitize URLs/dangling tags and remap surviving [Source N] citations to 1..M contiguously."""
+        """Sanitize URLs/dangling tags, deduplicate same-page citations, and remap [Source N] contiguously."""
         cited_chunks = [reranked_chunks[i - 1] for i in cited_indices] if has_sufficient_context else []
 
         # Step 1: Drop sentences containing ungrounded external URLs or (when abstaining) dangling claims
@@ -1827,14 +2394,28 @@ Answer:"""
         if not aligned_indices:
             return "", []
 
-        # Step 3: Build contiguous 1..M remapping (e.g., [1, 2, 4] -> {1: 1, 2: 2, 4: 3})
-        index_map = {orig_idx: new_idx for new_idx, orig_idx in enumerate(aligned_indices, start=1)}
+        # Step 3: Deduplicate same-(document_id, page_number) and prune redundant non-supporting same-doc pages
+        final_indices, raw_remap = cls._deduplicate_and_prune_citations(
+            filtered_text, aligned_indices, reranked_chunks
+        )
+        contiguous_for_kept = {orig_idx: new_idx for new_idx, orig_idx in enumerate(final_indices, start=1)}
+        index_map = {}
+        for orig_idx in aligned_indices:
+            mapped_orig = raw_remap.get(orig_idx, orig_idx)
+            if mapped_orig in contiguous_for_kept:
+                index_map[orig_idx] = contiguous_for_kept[mapped_orig]
+
         remapped_text = cls._remap_and_strip_source_tags(filtered_text, index_map)
-        return remapped_text, aligned_indices
+        return remapped_text, final_indices
 
     @classmethod
-    def _verify_citation_alignment(cls, final_answer: str, sources: list[dict]) -> bool:
-        """Verify every [Source N] tag in final_answer strictly maps to 1..len(sources)."""
+    def _verify_citation_alignment(
+        cls,
+        final_answer: str,
+        sources: list[dict],
+        cited_chunks: list[dict] | None = None,
+    ) -> bool:
+        """Verify every [Source N] tag maps to 1..len(sources) and asserted metric values exist in cited chunks."""
         if not final_answer or not sources or cls._is_full_abstention(final_answer):
             return False
         max_idx = len(sources)
@@ -1848,6 +2429,28 @@ Answer:"""
             num = int(num_str)
             if num < 1 or num > max_idx:
                 return False
+
+        # Verify decimal/slash/percentage metric tokens in affirmative answer exist in the supporting cited text
+        evidence_pool = cited_chunks if cited_chunks is not None else sources
+        combined_source_text = " ".join(
+            re.sub(r"\s+", "", (c.get('text') or c.get('chunk_text') or ''))
+            for c in evidence_pool
+        )
+        combined_raw_text = " ".join(
+            (c.get('text') or c.get('chunk_text') or '')
+            for c in evidence_pool
+        )
+        if combined_source_text:
+            for sent in re.split(r"(?<=[.!?])\s+|\n+", final_answer):
+                if not cls._BRACKET_SOURCE_RE.search(sent):
+                    continue
+                for metric in cls._extract_metric_tokens(sent):
+                    bare_num = re.sub(r"(?:%|/\d+(?:\.\d+)?)$", "", metric)
+                    if (
+                        metric not in combined_source_text
+                        and bare_num not in combined_raw_text
+                    ):
+                        return False
         return True
 
     def _resolve_cited_indices(self, response: str, chunks: List[Dict[str, Any]]) -> list[int]:

@@ -667,6 +667,29 @@ async def test_lock_heartbeat_resp_security_and_multireplica_config():
     )
     app_config.validate_startup_security(multi_prod_ok)
 
+    # 1b) Cold import with non-empty REDIS_URL must not trigger circular import between config & redis_lock
+    import subprocess
+    cold_env = dict(os.environ)
+    cold_env.update({
+        "APP_ENV": "production",
+        "QDRANT_MODE": "server",
+        "QDRANT_URL": "https://qdrant.internal:6333",
+        "QDRANT_API_KEY": "qdrant-secret",
+        "AI_SERVICE_API_KEY": "internal-secret",
+        "GEMINI_API_KEY": "gemini-secret",
+        "CORS_ORIGINS": "https://app.docuwise.ai",
+        "REDIS_URL": "redis://redis:6379",
+        "AI_REQUIRE_DISTRIBUTED_LOCK": "true",
+    })
+    cold_res = subprocess.run(
+        [sys.executable, "-c", "import main; print('COLD_IMPORT_OK')"],
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        env=cold_env,
+        capture_output=True,
+        text=True,
+    )
+    assert cold_res.returncode == 0 and "COLD_IMPORT_OK" in cold_res.stdout, cold_res.stderr
+
     # 2) URL validation security: ports, Unicode DB digits, CRLF, TLS downgrade params
     for bad_url in [
         "http://redis:6379",

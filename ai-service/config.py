@@ -1,10 +1,36 @@
 from typing import Optional
 import os
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
+
+def validate_redis_url(raw_url: str) -> str:
+    """Validate redis:// or rediss:// coordination URL without importing logger/settings."""
+    trimmed = (raw_url or "").strip()
+    if not trimmed:
+        return ""
+    if any(ch in trimmed for ch in ("\r", "\n", "\x00")):
+        raise ValueError("REDIS_URL cannot contain control characters")
+    parsed = urlparse(trimmed)
+    if parsed.scheme not in ("redis", "rediss") or not parsed.hostname:
+        raise ValueError("REDIS_URL must be a valid redis:// or rediss:// URL")
+    port = parsed.port
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("REDIS_URL port must be between 1 and 65535")
+    if parsed.path and parsed.path != "/":
+        db_part = parsed.path.lstrip("/")
+        if not (db_part.isascii() and db_part.isdigit()):
+            raise ValueError("REDIS_URL database index in path must be a non-negative integer")
+    if parsed.scheme == "rediss" and parsed.query:
+        query_params = parse_qs(parsed.query, keep_blank_values=True)
+        for key in ("ssl_cert_reqs", "cert_reqs"):
+            vals = [v.strip().lower() for v in query_params.get(key, [])]
+            if any(v in ("none", "cert_none", "optional", "cert_optional") for v in vals):
+                raise ValueError(f"REDIS_URL cannot weaken TLS certificate verification via {key}")
+    return trimmed
+
 
 _ENV_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 DEFAULT_EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -281,7 +307,6 @@ class Settings(BaseSettings):
         if self.GEMINI_MAX_RETRY_ATTEMPTS < 1 or self.GEMINI_MAX_RETRY_ATTEMPTS > 5:
             raise ValueError("GEMINI_MAX_RETRY_ATTEMPTS must be between 1 and 5")
         if (self.REDIS_URL or "").strip():
-            from utils.redis_lock import validate_redis_url
             self.REDIS_URL = validate_redis_url(self.REDIS_URL)
         if self.AI_PROCESS_LOCK_TTL_MS < 1000 or self.AI_PROCESS_LOCK_TTL_MS > 900000:
             raise ValueError("AI_PROCESS_LOCK_TTL_MS must be between 1000 and 900000")

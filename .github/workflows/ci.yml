@@ -171,6 +171,7 @@ jobs:
             ai-service/test_user_cleanup_regression.py
             ai-service/test_startup_bm25_rebuild.py
             ai-service/test_rag_regression.py
+            ai-service/test_rag_accuracy_integrity.py
           )
           for suite in "${suites[@]}"; do
             echo "=== RUNNING ${suite} ==="

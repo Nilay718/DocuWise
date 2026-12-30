@@ -601,7 +601,7 @@ const ChatPage = () => {
                                 </span>
                               </div>
                               {source.chunk_text && (
-                                <p className="text-xs text-[#5E554A] dark:text-[#A5B1C2] mt-1.5 line-clamp-2 leading-relaxed">
+                                <p className="text-xs text-[#5E554A] dark:text-[#A5B1C2] mt-1.5 leading-relaxed break-words">
                                   &quot;{source.chunk_text}&quot;
                                 </p>
                               )}

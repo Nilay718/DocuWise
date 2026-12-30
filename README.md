@@ -341,7 +341,7 @@ python test_phase2a_regression.py
 
 > **Note:** Legacy scripts inside `tests/` (such as `integration_test.mjs`, `reprocess_test.mjs`, and `*_regression.mjs`) connect directly to `localhost:5000` / local MongoDB and mutate live data—only run those against a disposable dev database. `ai-service/test_ocr_regression.py` calls a live LLM and expects a local `ai-service/test_fixtures/handwritten_declaration.jpeg` sample.
 >
-> **Pending E2E Scope:** All 24 isolated suites, ESLint, and the Vite production build pass, while full live browser + live Gemini API end-to-end verification remains pending.
+> **Live E2E & Staging Status:** Local full-stack browser end-to-end flows (six-service Docker Compose stack + live Vite frontend + MongoDB + Redis/BullMQ + Qdrant + OCR + live Gemini API chat/citations) and automated isolated suites are verified; external cloud staging integrations (live AWS S3, Cloudflare R2, and production email webhooks) remain unverified pending cloud credentials.
 
 ---
 
@@ -352,7 +352,7 @@ python test_phase2a_regression.py
 - **Local Disk Mode Requires Shared `UPLOAD_DIR`:** While `STORAGE_DRIVER=s3` removes cross-service disk sharing for new/migrated documents via AWS S3, Cloudflare R2, or MinIO, running with `STORAGE_DRIVER=local` (or serving un-migrated legacy local documents) still requires Express API, worker, and FastAPI to share the `UPLOAD_DIR` path.
 - **Single-Worker Embedded Qdrant (Default Local Dev):** When `QDRANT_MODE=local`, embedded Qdrant locks `./qdrant_data` and restricts Uvicorn to `workers=1`. Production deployments use `QDRANT_MODE=server` with `QDRANT_API_KEY`, payload indexes, and shared Qdrant-backed BM25 for multi-worker FastAPI scaling.
 - **2,000-Document Request Cap:** Search allowlists and chat upload catalogs are capped at 2,000 document IDs per request.
-- **No Neural CrossEncoder by Default:** `sentence-transformers` is left optional in `ai-service/requirements.txt` to keep setup lightweight; retrieval falls back to RRF ranking when absent.
+- **No Neural CrossEncoder by Default:** `sentence-transformers` is left optional in `ai-service/requirements.txt` to keep setup lightweight; when absent, `RerankerService` uses a deterministic evidence-aware fallback reranker over upstream RRF candidates rather than neural cross-encoding.
 
 ---
 

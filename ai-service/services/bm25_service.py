@@ -20,11 +20,13 @@ class BM25Service:
     _instance = None
 
     _STOPWORDS = frozenset({
-        'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'do', 'does', 'for',
-        'from', 'has', 'have', 'how', 'in', 'is', 'it', 'its', 'know', 'of',
-        'on', 'or', 'that', 'the', 'their', 'there', 'these', 'this', 'to',
-        'was', 'were', 'what', 'when', 'where', 'which', 'who', 'why', 'will',
-        'with', 'you', 'your'
+        'a', 'about', 'also', 'an', 'and', 'any', 'are', 'as', 'at', 'be', 'by',
+        'can', 'could', 'did', 'do', 'does', 'dont', 'for', 'from', 'give', 'got',
+        'had', 'has', 'have', 'how', 'in', 'info', 'inform', 'is', 'it', 'its',
+        'just', 'know', 'me', 'my', 'of', 'on', 'or', 'our', 'please', 'regarding',
+        'some', 'tell', 'that', 'the', 'their', 'there', 'these', 'this', 'to',
+        'want', 'was', 'were', 'what', 'when', 'where', 'which', 'who', 'why',
+        'will', 'with', 'would', 'you', 'your'
     })
     
     @classmethod
@@ -332,18 +334,28 @@ class BM25Service:
             self._documents[doc_key] = chunks
             self._dirty = True
     
-    def get_document_chunks(self, document_id: str, limit: int = 2) -> list[dict]:
-        """Return ordered indexed chunks for a specific document_id."""
+    def get_document_chunks(self, document_id: str, limit: int = 2, owner_id: Optional[str] = None) -> list[dict]:
+        """Return ordered indexed chunks for a specific document_id strictly scoped to owner_id when set."""
         doc_key = str(document_id)
         if self.uses_qdrant_source():
-            docs = self._load_qdrant_documents([doc_key])
+            docs = self._load_qdrant_documents([doc_key], owner_id=owner_id)
             chunks = list(docs.get(doc_key, []))
         else:
             with self._lock:
-                chunks = list(self._documents.get(doc_key, []))
+                raw_chunks = list(self._documents.get(doc_key, []))
+            if owner_id:
+                target_owner = str(owner_id)
+                fallback_owner = self._doc_owners.get(doc_key)
+                chunks = [
+                    c for c in raw_chunks
+                    if str(c.get('owner_id') or fallback_owner or '') == target_owner
+                ]
+            else:
+                chunks = raw_chunks
         chunks.sort(key=lambda c: (c.get('chunk_index') is None, c.get('chunk_index') or 0))
         return [{
             'document_id': doc_key,
+            'owner_id': c.get('owner_id'),
             'chunk_index': c.get('chunk_index', i),
             'page_number': c.get('page_number'),
             'text': c.get('text', ''),

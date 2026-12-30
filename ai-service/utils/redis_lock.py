@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import socket
 import ssl
 from typing import Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
-from utils.logger import get_logger
+from config import validate_redis_url
 
-logger = get_logger(__name__)
+logger = logging.getLogger(__name__)
 
 _MAX_RESP_BYTES = 1024 * 1024
 _MAX_ARRAY_ELEMENTS = 1024
@@ -29,31 +30,6 @@ _RENEW_LUA = (
 
 class RedisCoordinationError(RuntimeError):
     """Raised when Redis distributed coordination cannot be completed safely."""
-
-
-def validate_redis_url(raw_url: str) -> str:
-    trimmed = (raw_url or "").strip()
-    if not trimmed:
-        return ""
-    if any(ch in trimmed for ch in ("\r", "\n", "\x00")):
-        raise ValueError("REDIS_URL cannot contain control characters")
-    parsed = urlparse(trimmed)
-    if parsed.scheme not in ("redis", "rediss") or not parsed.hostname:
-        raise ValueError("REDIS_URL must be a valid redis:// or rediss:// URL")
-    port = parsed.port
-    if port is not None and not (1 <= port <= 65535):
-        raise ValueError("REDIS_URL port must be between 1 and 65535")
-    if parsed.path and parsed.path != "/":
-        db_part = parsed.path.lstrip("/")
-        if not (db_part.isascii() and db_part.isdigit()):
-            raise ValueError("REDIS_URL database index in path must be a non-negative integer")
-    if parsed.scheme == "rediss" and parsed.query:
-        query_params = parse_qs(parsed.query, keep_blank_values=True)
-        for key in ("ssl_cert_reqs", "cert_reqs"):
-            vals = [v.strip().lower() for v in query_params.get(key, [])]
-            if any(v in ("none", "cert_none", "optional", "cert_optional") for v in vals):
-                raise ValueError(f"REDIS_URL cannot weaken TLS certificate verification via {key}")
-    return trimmed
 
 
 class _RespReader:
