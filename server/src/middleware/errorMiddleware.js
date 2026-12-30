@@ -1,6 +1,12 @@
 import { errorResponse } from '../utils/responseHelper.js';
 import logger from '../utils/logger.js';
-import ApiError from '../utils/ApiError.js';
+import config from '../config/index.js';
+
+const redactSensitiveLogText = (value = '') => (
+  String(value)
+    .replace(/Bearer\s+[A-Za-z0-9\-_.]+/gi, 'Bearer [REDACTED]')
+    .replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
+);
 
 export const errorMiddleware = (err, req, res, next) => {
   let statusCode = err.statusCode || 500;
@@ -10,7 +16,11 @@ export const errorMiddleware = (err, req, res, next) => {
   if (err.name === 'ValidationError') {
     statusCode = 400;
     errorCode = 'VALIDATION_ERROR';
-    message = Object.values(err.errors).map(val => val.message).join(', ');
+    message = Object.values(err.errors).map((val) => val.message).join(', ');
+  } else if (err.name === 'CastError') {
+    statusCode = 400;
+    errorCode = 'INVALID_ID';
+    message = 'Invalid resource identifier';
   } else if (err.code === 11000) {
     statusCode = 400;
     errorCode = 'DUPLICATE_KEY_ERROR';
@@ -29,11 +39,20 @@ export const errorMiddleware = (err, req, res, next) => {
     message = err.message;
   }
 
-  // Log error
-  if (statusCode === 500) {
-    logger.error(`[500] ${err.message}`, { stack: err.stack, path: req.path });
+  const isProd = process.env.NODE_ENV === 'production' || config.env === 'production';
+
+  // Log server diagnostics without leaking sensitive strings
+  if (statusCode >= 500) {
+    logger.error(`[500] ${redactSensitiveLogText(err.message)}`, {
+      stack: redactSensitiveLogText(err.stack || ''),
+      path: req.path,
+    });
+    if (isProd) {
+      message = 'Internal server error';
+      errorCode = 'INTERNAL_ERROR';
+    }
   } else {
-    logger.warn(`[${statusCode}] ${message}`, { path: req.path });
+    logger.warn(`[${statusCode}] ${redactSensitiveLogText(message)}`, { path: req.path });
   }
 
   res.status(statusCode).json(errorResponse(message, errorCode));

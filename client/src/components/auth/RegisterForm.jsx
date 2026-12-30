@@ -44,8 +44,13 @@ const RegisterForm = () => {
     setIsLoading(true);
     try {
       const result = await register(name, email, password);
-      toast.success('Account created');
-      navigate(getPostAuthRoute(result?.data?.user), { replace: true });
+      if (result?.data?.verificationRequired) {
+        toast.success('Account created. Please check your email to verify your account.');
+        navigate('/verify-email', { replace: true });
+      } else {
+        toast.success('Account created');
+        navigate(getPostAuthRoute(result?.data?.user), { replace: true });
+      }
     } catch (error) {
       toast.error(error.response?.data?.message || 'Failed to register');
     } finally {

@@ -1,130 +1,98 @@
+import config from '../config/index.js';
 import documentService from '../services/documentService.js';
 import aiServiceClient from '../services/aiServiceClient.js';
-import notificationService from '../services/notificationService.js';
+import { executeDocumentIngestion } from '../services/documentIngestionProcessor.js';
+import storageService, { cleanupTempUploadFile } from '../services/storageService.js';
+import {
+  ACTIVE_JOB_STATES,
+  enqueueDocument,
+  getDocumentJobStatus,
+} from '../queues/documentIngestionQueue.js';
 import fs from 'fs';
-import path from 'path';
 import ApiError from '../utils/ApiError.js';
 import { success, errorResponse } from '../utils/responseHelper.js';
 import logger from '../utils/logger.js';
 import ingestionTracker from '../utils/ingestionTracker.js';
 
-const scheduleIngestionJob = ({
-  documentId,
-  ownerIdStr,
-  recipientId,
-  userId,
-  role,
-  fallbackTitle,
-  isReprocess = false,
-  reprocessRunId = null,
-}) => {
-  const docIdStr = String(documentId);
-  const successEventKey = isReprocess
-    ? `doc_reprocessed_${docIdStr}_${reprocessRunId}`
-    : `doc_processed_${docIdStr}`;
-  const failureEventKey = isReprocess
-    ? `doc_reprocess_failed_${docIdStr}_${reprocessRunId}`
-    : `doc_failed_${docIdStr}`;
+const streamDocumentResponse = (req, res, { doc, stream, contentLength, contentType, disposition }) => {
+  const asciiFallback = String(doc.originalFilename || 'document')
+    .replace(/[^\x20-\x7e]/g, '_')
+    .replace(/["\\;\r\n]/g, '_');
+  const encodedName = encodeURIComponent(doc.originalFilename || 'document');
+
+  res.setHeader('Content-Type', contentType || 'application/octet-stream');
+  if (Number.isFinite(contentLength) && contentLength >= 0) {
+    res.setHeader('Content-Length', contentLength);
+  }
+  res.setHeader('Content-Disposition', `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  req.on('close', () => {
+    if (stream && !stream.destroyed) stream.destroy();
+  });
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.status(404).json({ success: false, message: 'File not found in storage', errorCode: 'FILE_NOT_FOUND' });
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+};
+
+const scheduleInlineIngestionJob = (payload) => {
+  const docIdStr = String(payload.documentId);
+  const ownerIdStr = String(payload.ownerIdStr);
 
   setImmediate(() => {
     ingestionTracker.track(ownerIdStr, async () => {
       try {
-        if (ingestionTracker.isOwnerBlocked(ownerIdStr)) return;
-        await documentService.updateDocumentStatus(docIdStr, 'processing', 'extracting');
-        if (ingestionTracker.isOwnerBlocked(ownerIdStr)) return;
-
-        const targetDoc = await documentService.getDocumentById(docIdStr, userId, role);
-        const docTitle = targetDoc.title || targetDoc.originalFilename || fallbackTitle;
-        const result = await aiServiceClient.processDocument({
-          document_id: targetDoc._id.toString(),
-          file_path: path.resolve(targetDoc.filePath),
-          file_type: targetDoc.fileType,
-          original_filename: targetDoc.originalFilename,
-          owner_id: (targetDoc.owner._id || targetDoc.owner).toString(),
+        await executeDocumentIngestion(payload, {
+          finalizeFailure: true,
         });
-
-        if (ingestionTracker.isOwnerBlocked(ownerIdStr)) {
-          logger.info(`Ignored ingestion result for deleting/deleted owner ${ownerIdStr} (doc ${docIdStr})`);
-          return;
-        }
-
-        if (result.success) {
-          await documentService.updateDocumentStatus(targetDoc._id, 'processed', 'completed', {
-            extractedText: result.extracted_text,
-            pageCount: result.page_count,
-            chunkCount: result.chunk_count,
-            isOcrProcessed: result.is_ocr || false,
-            metadata: result.metadata || {},
-            predictedCategory: result.predicted_category,
-            classificationConfidence: result.classification_confidence,
-            processingError: null,
-            processedAt: new Date(),
-          });
-          logger.info(`Document ${targetDoc._id} ${isReprocess ? 'reprocessed' : 'processed'} successfully`);
-
-          if (!ingestionTracker.isOwnerBlocked(ownerIdStr)) {
-            notificationService.createNotification({
-              recipient: targetDoc.owner._id || targetDoc.owner,
-              type: 'document_processed',
-              title: isReprocess ? 'Document Reprocessed' : 'Document Ready',
-              message: isReprocess
-                ? `"${docTitle}" has been reprocessed and is ready.`
-                : `"${docTitle}" is processed and ready.`,
-              link: `/documents/${targetDoc._id}`,
-              referenceId: targetDoc._id,
-              referenceType: 'document',
-              eventKey: successEventKey,
-            }).catch(() => { });
-          }
-        } else {
-          const errMsg = result.error || (isReprocess ? 'Unknown reprocessing error' : 'Unknown processing error');
-          await documentService.updateDocumentStatus(targetDoc._id, 'failed', 'failed', {
-            processingError: errMsg,
-          });
-          logger.error(`Document ${targetDoc._id} ${isReprocess ? 'reprocessing' : 'processing'} failed: ${errMsg}`);
-
-          if (!ingestionTracker.isOwnerBlocked(ownerIdStr)) {
-            notificationService.createNotification({
-              recipient: targetDoc.owner._id || targetDoc.owner,
-              type: 'document_failed',
-              title: isReprocess ? 'Reprocessing Failed' : 'Processing Failed',
-              message: isReprocess
-                ? `Failed to reprocess "${docTitle}": ${errMsg}`
-                : `Failed to process "${docTitle}".`,
-              link: `/documents/${targetDoc._id}`,
-              referenceId: targetDoc._id,
-              referenceType: 'document',
-              eventKey: failureEventKey,
-            }).catch(() => { });
-          }
-        }
-      } catch (err) {
-        if (err?.statusCode === 404 || ingestionTracker.isOwnerBlocked(ownerIdStr)) {
-          logger.info(`Skipped status update for deleted document ${docIdStr}`);
-          return;
-        }
-        logger.error(`Document ${docIdStr} ${isReprocess ? 'reprocessing' : 'processing'} error: ${err.message}`);
-        await documentService.updateDocumentStatus(docIdStr, 'failed', 'failed', {
-          processingError: err.message,
-        }).catch(() => { });
-
-        if (!ingestionTracker.isOwnerBlocked(ownerIdStr)) {
-          notificationService.createNotification({
-            recipient: recipientId,
-            type: 'document_failed',
-            title: isReprocess ? 'Reprocessing Failed' : 'Processing Failed',
-            message: `${isReprocess ? 'Failed to reprocess' : 'Failed to process'} "${fallbackTitle}": ${err.message}`,
-            link: `/documents/${docIdStr}`,
-            referenceId: docIdStr,
-            referenceType: 'document',
-            eventKey: failureEventKey,
-          }).catch(() => { });
-        }
+      } catch {
+        // Inline failures are already persisted and logged inside executeDocumentIngestion
       } finally {
         ingestionTracker.finishDocument(docIdStr);
       }
     });
   });
+};
+
+const enqueueOrScheduleIngestion = async (payload) => {
+  if (config.ingestion.queueDriver !== 'bullmq') {
+    scheduleInlineIngestionJob(payload);
+    return { queued: true, driver: 'inline' };
+  }
+
+  try {
+    const enqueueRes = await enqueueDocument(payload);
+    if (!enqueueRes.queued) {
+      const cancelMsg = 'Document processing cancelled because document or account is being deleted';
+      await documentService.updateDocumentStatus(payload.documentId, 'failed', 'failed', {
+        processingError: cancelMsg,
+      }).catch(() => {});
+      throw new ApiError(409, cancelMsg, 'INGESTION_CANCELLED');
+    }
+    return enqueueRes;
+  } catch (err) {
+    if (err instanceof ApiError && err.statusCode === 409) {
+      throw err;
+    }
+    await documentService.updateDocumentStatus(payload.documentId, 'failed', 'failed', {
+      processingError: 'Document processing queue is temporarily unavailable. Please retry reprocessing.',
+    }).catch(() => {});
+
+    if (err instanceof ApiError && err.statusCode === 503) {
+      throw err;
+    }
+    logger.error(`Failed to enqueue ingestion for doc ${payload.documentId}: ${err.message}`);
+    throw new ApiError(
+      503,
+      'Document saved, but processing queue is temporarily unavailable. Please retry reprocessing.',
+      'QUEUE_UNAVAILABLE'
+    );
+  }
 };
 
 class DocumentController {
@@ -133,35 +101,60 @@ class DocumentController {
       if (!req.file) {
         return res.status(400).json(errorResponse('No file uploaded'));
       }
+      const stagedPath = req.file.path;
+      const usingCloudStorage = storageService.getDriver() === 's3';
+      let storedFileMeta;
       let doc;
+
       try {
-        doc = await documentService.createDocument(req.file, req.user._id);
+        storedFileMeta = await storageService.storeUploadedFile(req.file, req.user._id);
+      } finally {
+        if (usingCloudStorage && stagedPath) {
+          await cleanupTempUploadFile(stagedPath);
+        }
+      }
+
+      try {
+        doc = await documentService.createDocument(storedFileMeta, req.user._id);
       } catch (createErr) {
-        if (req.file.path) {
+        if (storedFileMeta?.storageProvider === 's3' && storedFileMeta?.storageKey) {
+          await storageService.deleteDocumentFile({
+            storageProvider: 's3',
+            storageKey: storedFileMeta.storageKey,
+            storageBucket: storedFileMeta.storageBucket,
+          }).catch((rollbackErr) => {
+            logger.warn(`Failed to roll back orphan S3 object ${storedFileMeta.storageKey}: ${rollbackErr.message}`);
+          });
+        } else if (stagedPath) {
           try {
-            await fs.promises.unlink(req.file.path);
+            await fs.promises.unlink(stagedPath);
           } catch (unlinkErr) {
             if (unlinkErr?.code !== 'ENOENT') {
-              logger.warn(`Failed to clean up orphan upload ${req.file.path}: ${unlinkErr.message}`);
+              logger.warn(`Failed to clean up orphan upload ${stagedPath}: ${unlinkErr.message}`);
             }
           }
         }
         throw createErr;
       }
 
-      // Trigger async AI processing (don't await — fire and forget)
+      // Trigger async AI processing cleanly via BullMQ (or explicit inline fallback)
       const ownerIdStr = (doc.owner._id || doc.owner).toString();
       const docIdStr = doc._id.toString();
-      ingestionTracker.tryBeginDocument(docIdStr);
-      scheduleIngestionJob({
+      const payload = {
         documentId: docIdStr,
+        ownerId: ownerIdStr,
         ownerIdStr,
         recipientId: doc.owner._id || doc.owner,
         userId: req.user._id,
         role: req.user.role,
         fallbackTitle: doc.title || doc.originalFilename,
         isReprocess: false,
-      });
+      };
+
+      if (config.ingestion.queueDriver !== 'bullmq') {
+        ingestionTracker.tryBeginDocument(docIdStr);
+      }
+      await enqueueOrScheduleIngestion(payload);
 
       return res.status(201).json(success('Document uploaded. Processing started.', doc));
     } catch (error) { next(error); }
@@ -199,30 +192,28 @@ class DocumentController {
 
   async downloadDocument(req, res, next) {
     try {
-      const doc = await documentService.getDocumentFile(req.params.id, req.user._id, req.user.role);
-      const absolutePath = path.resolve(doc.filePath);
-      res.setHeader('Content-Type', doc.mimeType || 'application/octet-stream');
-      res.setHeader('Content-Disposition', `attachment; filename="${doc.originalFilename}"`);
-      const { createReadStream } = await import('fs');
-      const fileStream = createReadStream(absolutePath);
-      fileStream.on('error', (err) => {
-        if (!res.headersSent) {
-          res.status(404).json({ success: false, message: 'File not found on disk' });
-        }
+      const { doc, stream, contentLength, contentType } = await documentService.getDocumentStream(
+        req.params.id,
+        req.user._id,
+        req.user.role
+      );
+      streamDocumentResponse(req, res, {
+        doc,
+        stream,
+        contentLength,
+        contentType: doc.mimeType || contentType || 'application/octet-stream',
+        disposition: 'attachment',
       });
-      fileStream.pipe(res);
     } catch (error) { next(error); }
   }
 
   async viewDocument(req, res, next) {
     try {
-      const doc = await documentService.getDocumentFile(req.params.id, req.user._id, req.user.role);
-      const absolutePath = path.resolve(doc.filePath);
-      const { existsSync, createReadStream } = await import('fs');
-      if (!existsSync(absolutePath)) {
-        return res.status(404).json({ success: false, message: 'File not found on disk', errorCode: 'FILE_NOT_FOUND' });
-      }
-
+      const { doc, stream, contentLength, contentType } = await documentService.getDocumentStream(
+        req.params.id,
+        req.user._id,
+        req.user.role
+      );
       const safeMimeTypes = {
         pdf: 'application/pdf',
         jpg: 'image/jpeg',
@@ -231,19 +222,13 @@ class DocumentController {
         txt: 'text/plain; charset=utf-8',
         docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       };
-
-      const contentType = safeMimeTypes[doc.fileType] || doc.mimeType || 'application/octet-stream';
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(doc.originalFilename)}"`);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-
-      const fileStream = createReadStream(absolutePath);
-      fileStream.on('error', (err) => {
-        if (!res.headersSent) {
-          res.status(404).json({ success: false, message: 'File not found on disk', errorCode: 'FILE_NOT_FOUND' });
-        }
+      streamDocumentResponse(req, res, {
+        doc,
+        stream,
+        contentLength,
+        contentType: safeMimeTypes[doc.fileType] || doc.mimeType || contentType || 'application/octet-stream',
+        disposition: 'inline',
       });
-      fileStream.pipe(res);
     } catch (error) { next(error); }
   }
 
@@ -280,13 +265,22 @@ class DocumentController {
   async reprocessDocument(req, res, next) {
     let lockAcquired = false;
     const docIdStr = String(req.params.id);
+    const useBullMq = config.ingestion.queueDriver === 'bullmq';
     try {
       // Verify ownership first
       const existingDoc = await documentService.getDocumentById(docIdStr, req.user._id, req.user.role);
-      if (!ingestionTracker.tryBeginDocument(docIdStr)) {
-        throw new ApiError(409, 'Document is already being processed', 'DOCUMENT_PROCESSING_IN_PROGRESS');
+
+      if (useBullMq) {
+        const jobStatus = await getDocumentJobStatus(docIdStr);
+        if (jobStatus.exists && ACTIVE_JOB_STATES.has(jobStatus.state)) {
+          throw new ApiError(409, 'Document is already being processed', 'DOCUMENT_PROCESSING_IN_PROGRESS');
+        }
+      } else {
+        if (!ingestionTracker.tryBeginDocument(docIdStr)) {
+          throw new ApiError(409, 'Document is already being processed', 'DOCUMENT_PROCESSING_IN_PROGRESS');
+        }
+        lockAcquired = true;
       }
-      lockAcquired = true;
 
       const doc = await documentService.updateDocumentStatus(docIdStr, 'uploaded', 'pending', {
         processingError: null,
@@ -296,16 +290,25 @@ class DocumentController {
       const displayName = existingDoc.title || existingDoc.originalFilename;
       const recipientIdStr = (recipientId?._id || recipientId).toString();
 
-      scheduleIngestionJob({
-        documentId: docIdStr,
-        ownerIdStr: recipientIdStr,
-        recipientId,
-        userId: req.user._id,
-        role: req.user.role,
-        fallbackTitle: displayName,
-        isReprocess: true,
-        reprocessRunId,
-      });
+      try {
+        await enqueueOrScheduleIngestion({
+          documentId: docIdStr,
+          ownerId: recipientIdStr,
+          ownerIdStr: recipientIdStr,
+          recipientId,
+          userId: req.user._id,
+          role: req.user.role,
+          fallbackTitle: displayName,
+          isReprocess: true,
+          reprocessRunId,
+        });
+      } catch (enqueueErr) {
+        // Restore active processing state if a concurrent API instance raced to enqueue first
+        if (enqueueErr instanceof ApiError && enqueueErr.errorCode === 'DOCUMENT_PROCESSING_IN_PROGRESS') {
+          await documentService.updateDocumentStatus(docIdStr, 'processing', 'extracting').catch(() => {});
+        }
+        throw enqueueErr;
+      }
 
       return res.json(success('Document re-queued for processing', doc));
     } catch (error) {

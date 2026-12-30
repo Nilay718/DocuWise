@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
+import config from '../config/index.js';
 import ChatMessage from '../models/ChatMessage.js';
 import ChatSession from '../models/ChatSession.js';
 import Document from '../models/Document.js';
@@ -8,13 +9,14 @@ import Notification from '../models/Notification.js';
 import User from '../models/User.js';
 import ApiError from '../utils/ApiError.js';
 import {
-  deleteUploadedFile,
   isTransientHttpError,
   withRetry,
 } from '../utils/deletionHelpers.js';
+import { cancelOwnerJobs, markOwnerBlocked } from '../queues/documentIngestionQueue.js';
 import ingestionTracker from '../utils/ingestionTracker.js';
 import logger from '../utils/logger.js';
 import aiServiceClient from './aiServiceClient.js';
+import storageService from './storageService.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -88,8 +90,9 @@ class AdminService {
     }
   }
 
-  async _deleteUploadedFile(doc, uploadDirOverride = null) {
-    return deleteUploadedFile(doc, uploadDirOverride);
+  async _deleteUploadedFile(doc, uploadDirOverride = null, storageOverride = null) {
+    const activeStorage = storageOverride || storageService;
+    return activeStorage.deleteDocumentFile(doc, { uploadDir: uploadDirOverride });
   }
 
   async getStats() {
@@ -200,9 +203,32 @@ class AdminService {
     const retryBaseDelayMs = Number.isFinite(options.retryBaseDelayMs) ? options.retryBaseDelayMs : 150;
     const ingestionWaitTimeoutMs = Number.isFinite(options.ingestionWaitTimeoutMs) ? options.ingestionWaitTimeoutMs : 15000;
     const targetUserIdStr = targetUser._id.toString();
+    const useQueueCoordination = Boolean(options.cancelOwnerJobs) || config.ingestion.queueDriver === 'bullmq';
 
     // Prevent any new/deferred ingestion workers for this user and drain active local ones first.
     tracker.markOwnerBlocked(targetUserIdStr);
+    if (useQueueCoordination) {
+      const markBlockedFn = options.markOwnerBlocked || markOwnerBlocked;
+      try {
+        await markBlockedFn(targetUserIdStr, options.queueOptions || {});
+      } catch (err) {
+        const apiErr = new ApiError(
+          503,
+          `User deletion deferred because queue coordination failed: ${err.message}`,
+          'QUEUE_UNAVAILABLE'
+        );
+        apiErr.cleanupReport = {
+          userId: targetUserIdStr,
+          email: targetUser.email,
+          recoverable: true,
+          userRecordPreserved: true,
+          completedSteps: [],
+          failedSteps: [{ step: 'queue_owner_block', message: err.message }],
+        };
+        throw apiErr;
+      }
+    }
+
     const localIngestionDrained = await tracker.waitForOwnerIdle(targetUserIdStr, ingestionWaitTimeoutMs);
     if (!localIngestionDrained) {
       const apiErr = new ApiError(
@@ -221,8 +247,57 @@ class AdminService {
       throw apiErr;
     }
 
-    const docs = await Document.find({ owner: targetUser._id }).select('_id filePath storedFilename originalFilename');
+    const docs = await Document.find({ owner: targetUser._id }).select(
+      '_id filePath storedFilename originalFilename storageProvider storageKey storageBucket'
+    );
     const docIds = docs.map((d) => d._id.toString());
+
+    if (useQueueCoordination) {
+      const cancelOwnerFn = options.cancelOwnerJobs || cancelOwnerJobs;
+      let queueCancelRes;
+      try {
+        queueCancelRes = await cancelOwnerFn(targetUserIdStr, docIds, {
+          waitForActiveMs: ingestionWaitTimeoutMs,
+          ...(options.queueOptions || {}),
+        });
+      } catch (err) {
+        const apiErr = new ApiError(
+          503,
+          `User deletion deferred because queue job cancellation failed: ${err.message}`,
+          'QUEUE_UNAVAILABLE'
+        );
+        apiErr.cleanupReport = {
+          userId: targetUserIdStr,
+          email: targetUser.email,
+          recoverable: true,
+          userRecordPreserved: true,
+          completedSteps: [],
+          failedSteps: [{ step: 'queue_job_cancel', message: err.message }],
+        };
+        throw apiErr;
+      }
+
+      if (queueCancelRes?.pendingActiveIds?.length > 0) {
+        const apiErr = new ApiError(
+          503,
+          'User deletion deferred because queued document ingestion is still finishing; please retry',
+          'INGESTION_IN_PROGRESS'
+        );
+        apiErr.cleanupReport = {
+          userId: targetUserIdStr,
+          email: targetUser.email,
+          recoverable: true,
+          userRecordPreserved: true,
+          completedSteps: [],
+          failedSteps: [{
+            step: 'queue_ingestion_drain',
+            message: `Timed out waiting for ${queueCancelRes.pendingActiveIds.length} active BullMQ job(s)`,
+            pendingDocumentIds: queueCancelRes.pendingActiveIds,
+          }],
+        };
+        throw apiErr;
+      }
+    }
     const sessions = await ChatSession.find({ user: targetUser._id }).select('_id');
     const sessionIds = sessions.map((s) => s._id);
     const feedbacks = await Feedback.find({ userId: targetUser._id }).select('_id');
@@ -267,14 +342,15 @@ class AdminService {
       throw apiErr;
     }
 
-    // Step 2: Delete original uploaded files from configured UPLOAD_DIR.
+    // Step 2: Delete original uploaded files from configured storage (local UPLOAD_DIR or S3).
+    const activeStorage = options.storageService || storageService;
     const cleanedDocObjectIds = [];
     const failedFiles = [];
     let filesDeleted = 0;
 
     for (const doc of docs) {
       try {
-        const res = await this._deleteUploadedFile(doc, uploadDir);
+        const res = await this._deleteUploadedFile(doc, uploadDir, activeStorage);
         if (res.deleted) filesDeleted += 1;
         cleanedDocObjectIds.push(doc._id);
       } catch (err) {

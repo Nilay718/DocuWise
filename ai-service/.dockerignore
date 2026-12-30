@@ -1,0 +1,17 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.env.*
+!.env.example
+qdrant_data/
+chroma_data/
+bm25_data/
+logs/
+*.log
+test_*.py
+test_fixtures/
+tessdata/osd.traineddata
+.git/

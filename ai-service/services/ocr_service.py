@@ -1,7 +1,9 @@
+import os
 import pytesseract
 from PIL import Image, ImageEnhance, ImageFilter
 import io
 from typing import Union, Optional
+from config import get_settings, parse_ocr_languages
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -10,8 +12,74 @@ class OCRService:
     """Handles OCR processing for scanned documents and images.
     Uses pytesseract with Pillow-based image preprocessing for improved accuracy."""
     
-    def __init__(self):
+    def __init__(self, settings=None):
+        self._settings_override = settings
         self._available = None
+
+    @property
+    def _settings(self):
+        return self._settings_override or get_settings()
+
+    def _get_tessdata_dir(self) -> Optional[str]:
+        env_prefix = (os.environ.get("TESSDATA_PREFIX") or "").strip()
+        if env_prefix and os.path.isdir(env_prefix):
+            return env_prefix
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        bundled_dir = os.path.join(base_dir, "tessdata")
+        return bundled_dir if os.path.isdir(bundled_dir) else None
+
+    def get_configured_languages(self, lang: Optional[str] = None) -> str:
+        raw = lang if lang else getattr(self._settings, "OCR_LANGUAGES", "hin+eng")
+        codes = parse_ocr_languages(raw)
+        return "+".join(codes)
+
+    def get_available_languages(self) -> list[str]:
+        tessdata_dir = self._get_tessdata_dir()
+        if tessdata_dir and not os.environ.get("TESSDATA_PREFIX"):
+            os.environ["TESSDATA_PREFIX"] = tessdata_dir
+
+        langs: set[str] = set()
+        if self.is_available():
+            try:
+                config_arg = f'--tessdata-dir "{tessdata_dir}"' if tessdata_dir else ""
+                for code in pytesseract.get_languages(config=config_arg):
+                    if code and code != "osd":
+                        langs.add(code.strip().lower())
+            except Exception as exc:
+                logger.warning(f"Failed to query pytesseract languages: {exc}")
+
+        if tessdata_dir and os.path.isdir(tessdata_dir):
+            for entry in os.listdir(tessdata_dir):
+                if entry.endswith(".traineddata") and entry != "osd.traineddata":
+                    langs.add(entry[:-len(".traineddata")].lower())
+
+        return sorted(langs)
+
+    def validate_languages(self, lang: Optional[str] = None, *, require_tesseract: bool = False) -> dict:
+        """Validate requested OCR_LANGUAGES against available Tesseract traineddata packs."""
+        requested_codes = parse_ocr_languages(self.get_configured_languages(lang))
+        tessdata_dir = self._get_tessdata_dir()
+        if require_tesseract and not self.is_available():
+            raise RuntimeError(
+                f"Tesseract OCR binary is unavailable; cannot validate OCR_LANGUAGES='{ '+'.join(requested_codes) }'"
+            )
+
+        available = set(self.get_available_languages())
+        missing = [code for code in requested_codes if code not in available]
+        if missing:
+            raise RuntimeError(
+                f"Unavailable Tesseract OCR language pack(s): {', '.join(missing)} "
+                f"(configured OCR_LANGUAGES='{ '+'.join(requested_codes) }', "
+                f"tessdata_dir='{tessdata_dir or 'system default'}', "
+                f"available={sorted(available)})"
+            )
+
+        return {
+            "configured": "+".join(requested_codes),
+            "codes": requested_codes,
+            "available": sorted(available),
+            "tessdata_dir": tessdata_dir,
+        }
     
     def is_available(self) -> bool:
         """Check if Tesseract OCR is installed and available."""
@@ -36,14 +104,11 @@ class OCRService:
             raise ValueError(f"Unsupported image input type: {type(image_input)}")
 
     def _setup_tessdata(self) -> str:
-        """Setup tessdata path and determine available language."""
-        import os
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        tessdata_dir = os.path.join(base_dir, 'tessdata')
-        if os.path.exists(os.path.join(tessdata_dir, 'hin.traineddata')):
+        """Setup tessdata path and return validated OCR_LANGUAGES string."""
+        tessdata_dir = self._get_tessdata_dir()
+        if tessdata_dir:
             os.environ['TESSDATA_PREFIX'] = tessdata_dir
-            return 'hin+eng'
-        return 'eng'
+        return self.get_configured_languages()
 
     def get_preprocessing_variants(self, image: Image.Image) -> list:
         """Generate candidate preprocessing variants for OCR quality comparison.

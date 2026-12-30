@@ -1,0 +1,236 @@
+name: DocuWise CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  client-check:
+    name: Client Lint & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install client dependencies
+        run: npm --prefix client ci
+
+      - name: Run client ESLint
+        run: npm --prefix client run lint
+
+      - name: Run client production Vite build
+        run: npm --prefix client run build
+
+  node-tests:
+    name: Isolated Node.js & SSR Suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NODE_ENV: test
+      QUEUE_DRIVER: inline
+      JWT_SECRET: ci_synthetic_jwt_access_secret_min_32_chars_001
+      JWT_REFRESH_SECRET: ci_synthetic_jwt_refresh_secret_min_32_chars_002
+      AI_SERVICE_API_KEY: ci_synthetic_internal_ai_service_key_001
+      CORS_ORIGIN: http://localhost:5173
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            client/package-lock.json
+
+      - name: Cache MongoMemoryServer binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mongodb-binaries
+          key: ${{ runner.os }}-mongodb-binaries-${{ hashFiles('server/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-mongodb-binaries-
+
+      - name: Install server dependencies
+        run: npm --prefix server ci
+
+      - name: Install client dependencies (for Vite SSR UI tests)
+        run: npm --prefix client ci
+
+      - name: Run isolated Node.js and SSR regression suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          suites=(
+            tests/auth_session_security_test.mjs
+            tests/auth_ui_and_email_test.mjs
+            tests/cross_user_isolation_test.mjs
+            tests/client_transport_resilience_test.mjs
+            tests/admin_rbac_feedback_test.mjs
+            tests/node_search_filters_test.mjs
+            tests/node_chat_time_and_errors_test.mjs
+            tests/chat_catalog_discovery_test.mjs
+            tests/search_fixes_regression.mjs
+            tests/phase1_security_hardening_test.mjs
+            tests/document_deletion_cascade_test.mjs
+            tests/document_processing_failure_test.mjs
+            tests/admin_user_deletion_test.mjs
+            tests/phase2_step1_redis_config_test.mjs
+            tests/phase2_step2_ingestion_processor_test.mjs
+            tests/phase2_batch2_queue_worker_test.mjs
+            tests/phase2_batch3_integration_test.mjs
+            tests/phase3_batch2_s3_storage_test.mjs
+            tests/phase3_batch3_multilingual_reindex_test.mjs
+            tests/final_p0_code_hardening_test.mjs
+            tests/stage_b_deployment_reliability_test.mjs
+            tests/p1_batch3_redis_rate_limit_test.mjs
+            tests/core_ui_flows_test.mjs
+            tests/chat_page_ui_test.mjs
+            tests/search_page_ui_test.mjs
+            tests/admin_user_deletion_frontend_test.mjs
+          )
+          for suite in "${suites[@]}"; do
+            echo "=== RUNNING ${suite} ==="
+            node "${suite}"
+          done
+
+  python-tests:
+    name: Isolated Python AI Service Suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      APP_ENV: development
+      AI_SERVICE_API_KEY: ci_synthetic_internal_ai_service_key_001
+      QDRANT_MODE: local
+      OCR_LANGUAGES: hin+eng
+      OCR_VALIDATE_ON_STARTUP: "true"
+      FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed_cache
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Tesseract OCR & English/Hindi language packs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-hin libglib2.0-0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ai-service/requirements.txt
+
+      - name: Cache FastEmbed ONNX models
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/fastembed_cache
+          key: ${{ runner.os }}-fastembed-v1
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r ai-service/requirements.txt
+
+      - name: Run isolated Python AI service suites
+        shell: bash
+        env:
+          TESSDATA_PREFIX: ${{ github.workspace }}/ai-service/tessdata
+        run: |
+          set -euo pipefail
+          suites=(
+            ai-service/test_final_p0_hardening.py
+            ai-service/test_internal_auth_validation.py
+            ai-service/test_extraction_chunking_unit.py
+            ai-service/test_phase1_upload_security.py
+            ai-service/test_phase2a_regression.py
+            ai-service/test_phase3_batch1_qdrant_server.py
+            ai-service/test_phase3_batch2_s3_storage.py
+            ai-service/test_phase3_batch3_multilingual_ocr.py
+            ai-service/test_document_deletion_regression.py
+            ai-service/test_user_cleanup_regression.py
+            ai-service/test_startup_bm25_rebuild.py
+            ai-service/test_rag_regression.py
+          )
+          for suite in "${suites[@]}"; do
+            echo "=== RUNNING ${suite} ==="
+            python "${suite}"
+          done
+
+      - name: Run BGE-calibrated search regression suite
+        env:
+          TESSDATA_PREFIX: ${{ github.workspace }}/ai-service/tessdata
+          EMBEDDING_MODEL: BAAI/bge-small-en-v1.5
+          SEMANTIC_SCORE_THRESHOLD: "0.64"
+        run: python ai-service/test_search_regression.py
+
+  docker-build:
+    name: Docker Compose & Image Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validate Docker Compose configuration
+        run: docker compose --env-file .env.docker.example config -q
+
+      - name: Build application Docker images (api, worker, ai-service)
+        run: docker compose --env-file .env.docker.example build api worker ai-service
+
+  redis-tests:
+    name: Live Redis Rate-Limit Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      NODE_ENV: test
+      LIVE_REDIS_URL: redis://127.0.0.1:6379
+      LIVE_REDIS_OUTAGE_MODE: client-pause
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install server dependencies
+        run: npm --prefix server ci
+
+      - name: Run live Redis distributed rate-limit suite
+        run: node tests/p1_batch3_live_redis_rate_limit_test.mjs

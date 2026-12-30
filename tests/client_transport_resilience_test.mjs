@@ -185,14 +185,101 @@ try {
     await assert.rejects(() => axiosClient.post('/auth/login', { email: 'a@b.com', password: 'x' }));
     assert.equal(refreshCalls, 1);
 
-    // Failed refresh clears storage and redirects to /login
+    // Failed refresh with confirmed rejection clears storage and redirects to /login
     clientAxios.post = async () => {
-      throw new Error('Refresh token revoked');
+      const err = new Error('Refresh token revoked');
+      err.response = { status: 401, data: { errorCode: 'INVALID_REFRESH_TOKEN' } };
+      throw err;
     };
     await assert.rejects(() => axiosClient.get('/documents'));
     assert.equal(globalThis.localStorage.getItem('token'), null);
     assert.equal(globalThis.localStorage.getItem('refreshToken'), null);
     assert.equal(globalThis.window.location.href, '/login');
+  });
+
+  await runCase('3. Five simultaneous 401 responses trigger exactly one refresh request and retry all 5 requests cleanly', async () => {
+    globalThis.localStorage.clear();
+    globalThis.localStorage.setItem('token', 'expired_concurrent_access');
+    globalThis.localStorage.setItem('refreshToken', 'concurrent_refresh_1');
+    globalThis.window.location = { pathname: '/documents', href: '/documents' };
+
+    let totalResourceAttempts = 0;
+    axiosClient.defaults.adapter = async (config) => {
+      totalResourceAttempts += 1;
+      if (config.headers.Authorization === 'Bearer expired_concurrent_access') {
+        const err = new Error('Unauthorized');
+        err.config = config;
+        err.response = { status: 401, data: { message: 'Token expired' }, config };
+        throw err;
+      }
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: { ok: true, url: config.url, usedToken: config.headers.Authorization },
+      };
+    };
+
+    let refreshCallCount = 0;
+    clientAxios.post = async (url, body) => {
+      refreshCallCount += 1;
+      assert.equal(url, '/api/auth/refresh');
+      assert.equal(body.refreshToken, 'concurrent_refresh_1');
+      // Yield slightly so all 5 concurrent callers observe inFlightRefreshPromise
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        data: {
+          data: {
+            accessToken: 'fresh_concurrent_access',
+            refreshToken: 'fresh_concurrent_refresh',
+          },
+        },
+      };
+    };
+
+    const results = await Promise.all([
+      axiosClient.get('/documents?page=1'),
+      axiosClient.get('/documents?page=2'),
+      axiosClient.get('/documents?page=3'),
+      axiosClient.get('/documents?page=4'),
+      axiosClient.get('/documents?page=5'),
+    ]);
+
+    assert.equal(refreshCallCount, 1, 'Expected exactly 1 refresh POST for 5 concurrent 401s');
+    assert.equal(totalResourceAttempts, 10, 'Expected 5 initial 401s + 5 successful retries');
+    assert.ok(results.every((r) => r.status === 200 && r.data.usedToken === 'Bearer fresh_concurrent_access'));
+    assert.equal(globalThis.localStorage.getItem('token'), 'fresh_concurrent_access');
+    assert.equal(globalThis.localStorage.getItem('refreshToken'), 'fresh_concurrent_refresh');
+  });
+
+  await runCase('4. Transient network/503 refresh failure preserves tokens without redirect; no infinite retry loops', async () => {
+    globalThis.localStorage.clear();
+    globalThis.localStorage.setItem('token', 'still_held_access');
+    globalThis.localStorage.setItem('refreshToken', 'still_held_refresh');
+    globalThis.window.location = { pathname: '/chat', href: '/chat' };
+
+    let attempts = 0;
+    axiosClient.defaults.adapter = async (config) => {
+      attempts += 1;
+      const err = new Error('Unauthorized');
+      err.config = config;
+      err.response = { status: 401, data: { message: 'Token expired' }, config };
+      throw err;
+    };
+
+    clientAxios.post = async () => {
+      const netErr = new Error('Network Error');
+      netErr.isAxiosError = true;
+      netErr.code = 'ERR_NETWORK';
+      throw netErr;
+    };
+
+    await assert.rejects(() => axiosClient.get('/documents'), (err) => err.code === 'ERR_NETWORK');
+    assert.equal(attempts, 1, 'Must not retry infinitely when refresh fails');
+    assert.equal(globalThis.localStorage.getItem('token'), 'still_held_access');
+    assert.equal(globalThis.localStorage.getItem('refreshToken'), 'still_held_refresh');
+    assert.equal(globalThis.window.location.href, '/chat', 'Must not redirect to /login on transient network outage');
   });
 } finally {
   aiServiceClient.client.defaults.baseURL = origAiBaseUrl;

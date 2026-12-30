@@ -414,7 +414,7 @@ try {
     assert.equal(refreshedMe.data.data?.email, 'alice.auth.synthetic@example.com');
     assert.notEqual(refreshedMe.data.data?._id, bobId);
 
-    // Bob logs out -> 200 OK; verifies current stateless logout design & Alice isolation
+    // Bob logs out -> 200 OK; Bob's active refresh tokens are revoked while Alice remains unaffected
     const bobLogout = await jsonRequest(baseUrl, '/auth/logout', { method: 'POST', token: bobAccess });
     assert.equal(bobLogout.status, 200);
     assert.equal(bobLogout.data.success, true);
@@ -425,15 +425,376 @@ try {
     assert.equal(aliceStillValid.status, 200);
     assert.equal(aliceStillValid.data.data?.email, 'alice.auth.synthetic@example.com');
 
-    // Document & assert actual stateless server behavior on logout (no server-side JWT/refresh blacklist)
+    // Revoked refresh token cannot be used after logout
     const bobRefreshAfterLogout = await jsonRequest(baseUrl, '/auth/refresh', {
       method: 'POST',
       body: { refreshToken: bobRefresh },
     });
-    assert.equal(bobRefreshAfterLogout.status, 200);
-    const bobCheck = await jsonRequest(baseUrl, '/auth/me', { token: bobRefreshAfterLogout.data.data.accessToken });
-    assert.equal(bobCheck.status, 200);
-    assert.equal(bobCheck.data.data?._id, bobId, 'Refreshed token after stateless logout stays bound to Bob, never Alice');
+    assert.equal(bobRefreshAfterLogout.status, 401);
+    assert.equal(bobRefreshAfterLogout.data.errorCode, 'INVALID_REFRESH_TOKEN');
+  });
+
+  await runCase('8. Refresh token rotation invalidates prior token and reuse revokes the token family', async () => {
+    const authService = (await import('../server/src/services/authService.js')).default;
+    const RefreshToken = (await import('../server/src/models/RefreshToken.js')).default;
+
+    const rotLogin = await jsonRequest(baseUrl, '/auth/login', {
+      method: 'POST',
+      body: { email: 'alice.auth.synthetic@example.com', password: 'SyntheticPass!1' },
+    });
+    assert.equal(rotLogin.status, 200);
+    const r1 = rotLogin.data.data.refreshToken;
+
+    // Raw refresh token must NOT be persisted in DB
+    const rawMatch = await RefreshToken.findOne({ tokenHash: r1 }).lean();
+    assert.equal(rawMatch, null, 'Raw refresh token must never be stored directly');
+    const hashedRecord = await RefreshToken.findOne({ tokenHash: (await import('../server/src/services/authService.js')).hashOpaqueToken(r1) }).lean();
+    assert.ok(hashedRecord && hashedRecord.familyId, 'Hashed refresh token family record must exist');
+
+    // Rotate r1 -> r2
+    const ref1 = await jsonRequest(baseUrl, '/auth/refresh', {
+      method: 'POST',
+      body: { refreshToken: r1 },
+    });
+    assert.equal(ref1.status, 200);
+    const r2 = ref1.data.data.refreshToken;
+    assert.notEqual(r2, r1);
+
+    // Reusing already-rotated r1 must fail AND revoke entire family (including r2)
+    const reuseR1 = await jsonRequest(baseUrl, '/auth/refresh', {
+      method: 'POST',
+      body: { refreshToken: r1 },
+    });
+    assert.equal(reuseR1.status, 401);
+    assert.equal(reuseR1.data.errorCode, 'INVALID_REFRESH_TOKEN');
+
+    const r2AfterReuse = await jsonRequest(baseUrl, '/auth/refresh', {
+      method: 'POST',
+      body: { refreshToken: r2 },
+    });
+    assert.equal(r2AfterReuse.status, 401, 'Subsequent r2 in compromised family must be revoked');
+    assert.equal(r2AfterReuse.data.errorCode, 'INVALID_REFRESH_TOKEN');
+  });
+
+  await runCase('9. Password change invalidates prior access tokens and refresh sessions', async () => {
+    const loginBefore = await jsonRequest(baseUrl, '/auth/login', {
+      method: 'POST',
+      body: { email: 'bob.auth.synthetic@example.com', password: 'BobPass!1' },
+    });
+    assert.equal(loginBefore.status, 200);
+    const oldAccess = loginBefore.data.data.accessToken;
+    const oldRefresh = loginBefore.data.data.refreshToken;
+
+    const changeRes = await jsonRequest(baseUrl, '/users/password', {
+      method: 'PUT',
+      token: oldAccess,
+      body: { currentPassword: 'BobPass!1', newPassword: 'BobNewPass!2' },
+    });
+    assert.equal(changeRes.status, 200);
+
+    // Previous access token must now be rejected (TOKEN_REVOKED)
+    const staleAccessRes = await jsonRequest(baseUrl, '/auth/me', { token: oldAccess });
+    assert.equal(staleAccessRes.status, 401);
+    assert.equal(staleAccessRes.data.errorCode, 'TOKEN_REVOKED');
+
+    // Previous refresh token must also be revoked
+    const staleRefreshRes = await jsonRequest(baseUrl, '/auth/refresh', {
+      method: 'POST',
+      body: { refreshToken: oldRefresh },
+    });
+    assert.equal(staleRefreshRes.status, 401);
+  });
+
+  await runCase('10. Single-use password reset & email verification tokens work once, expire, and invalidate old sessions', async () => {
+    const { setTestEmailSink } = await import('../server/src/services/emailService.js');
+    const AuthActionToken = (await import('../server/src/models/AuthActionToken.js')).default;
+    const capturedEmails = [];
+    setTestEmailSink((msg) => { capturedEmails.push(msg); });
+
+    try {
+      // Login first so we can verify old session dies after resetPassword
+      const preResetLogin = await jsonRequest(baseUrl, '/auth/login', {
+        method: 'POST',
+        body: { email: 'bob.auth.synthetic@example.com', password: 'BobNewPass!2' },
+      });
+      assert.equal(preResetLogin.status, 200);
+      const preResetAccess = preResetLogin.data.data.accessToken;
+      const preResetRefresh = preResetLogin.data.data.refreshToken;
+
+      // Request password reset -> generic 200 response never leaks token
+      const forgotRes = await jsonRequest(baseUrl, '/auth/forgot-password', {
+        method: 'POST',
+        body: { email: 'bob.auth.synthetic@example.com' },
+      });
+      assert.equal(forgotRes.status, 200);
+      assert.equal(JSON.stringify(forgotRes.data).includes('token'), false);
+
+      // Unknown email returns identical 200 without enumeration
+      const forgotUnknown = await jsonRequest(baseUrl, '/auth/forgot-password', {
+        method: 'POST',
+        body: { email: 'unknown.nobody@example.com' },
+      });
+      assert.equal(forgotUnknown.status, 200);
+      assert.equal(forgotUnknown.data.message, forgotRes.data.message);
+
+      const resetEmail = capturedEmails.find((e) => e.type === 'password_reset');
+      assert.ok(resetEmail?.token);
+
+      // Expired token rejected
+      const expiredToken = 'e'.repeat(64);
+      const { hashOpaqueToken } = await import('../server/src/services/authService.js');
+      await AuthActionToken.create({
+        user: bobId,
+        type: 'password_reset',
+        tokenHash: hashOpaqueToken(expiredToken),
+        expiresAt: new Date(Date.now() - 60000),
+      });
+      const expRes = await jsonRequest(baseUrl, '/auth/reset-password', {
+        method: 'POST',
+        body: { token: expiredToken, newPassword: 'ShouldFailPass!9' },
+      });
+      assert.equal(expRes.status, 400);
+      assert.equal(expRes.data.errorCode, 'INVALID_RESET_TOKEN');
+
+      // Valid reset token succeeds once and revokes previous sessions
+      const resetOk = await jsonRequest(baseUrl, '/auth/reset-password', {
+        method: 'POST',
+        body: { token: resetEmail.token, newPassword: 'BobResetPass!3' },
+      });
+      assert.equal(resetOk.status, 200);
+
+      // Reusing same reset token rejected
+      const reuseReset = await jsonRequest(baseUrl, '/auth/reset-password', {
+        method: 'POST',
+        body: { token: resetEmail.token, newPassword: 'BobResetPass!4' },
+      });
+      assert.equal(reuseReset.status, 400);
+      assert.equal(reuseReset.data.errorCode, 'INVALID_RESET_TOKEN');
+
+      // Prior sessions dead; new password logs in
+      assert.equal((await jsonRequest(baseUrl, '/auth/me', { token: preResetAccess })).status, 401);
+      assert.equal((await jsonRequest(baseUrl, '/auth/refresh', { method: 'POST', body: { refreshToken: preResetRefresh } })).status, 401);
+
+      const loginAfterReset = await jsonRequest(baseUrl, '/auth/login', {
+        method: 'POST',
+        body: { email: 'bob.auth.synthetic@example.com', password: 'BobResetPass!3' },
+      });
+      assert.equal(loginAfterReset.status, 200);
+
+      // Email verification: request, verify once, reject reuse and expired tokens
+      const reqVer = await jsonRequest(baseUrl, '/auth/request-verification', {
+        method: 'POST',
+        body: { email: 'bob.auth.synthetic@example.com' },
+      });
+      assert.equal(reqVer.status, 200);
+      const verEmail = [...capturedEmails].reverse().find((e) => e.type === 'email_verification');
+      assert.ok(verEmail?.token);
+
+      const verOk = await jsonRequest(baseUrl, '/auth/verify-email', {
+        method: 'POST',
+        body: { token: verEmail.token },
+      });
+      assert.equal(verOk.status, 200);
+      const bobDoc = await User.findById(bobId).lean();
+      assert.equal(bobDoc.isEmailVerified, true);
+
+      const verReuse = await jsonRequest(baseUrl, '/auth/verify-email', {
+        method: 'POST',
+        body: { token: verEmail.token },
+      });
+      assert.equal(verReuse.status, 400);
+      assert.equal(verReuse.data.errorCode, 'INVALID_VERIFICATION_TOKEN');
+
+      // Case-insensitive mixed-case email registration normalizes & works cleanly
+      const mixedReg = await jsonRequest(baseUrl, '/auth/register', {
+        method: 'POST',
+        body: { name: 'Mixed Case User', email: '  MiXeD.User@Example.COM ', password: 'MixedPass!123' },
+      });
+      assert.equal(mixedReg.status, 201);
+      assert.equal(mixedReg.data.data.user.email, 'mixed.user@example.com');
+    } finally {
+      setTestEmailSink(null);
+    }
+  });
+
+  await runCase('11. Deterministic concurrent refresh race: family revocation during rotation cannot leave child token active', async () => {
+    const RefreshToken = (await import('../server/src/models/RefreshToken.js')).default;
+    const { hashOpaqueToken } = await import('../server/src/services/authService.js');
+
+    const raceLogin = await jsonRequest(baseUrl, '/auth/login', {
+      method: 'POST',
+      body: { email: 'alice.auth.synthetic@example.com', password: 'SyntheticPass!1' },
+    });
+    assert.equal(raceLogin.status, 200);
+    const r1 = raceLogin.data.data.refreshToken;
+    const r1Record = await RefreshToken.findOne({ tokenHash: hashOpaqueToken(r1) }).lean();
+    assert.ok(r1Record && r1Record.familyId);
+    const targetFamilyId = r1Record.familyId;
+
+    const originalCreate = RefreshToken.create.bind(RefreshToken);
+    let intercepted = false;
+    let reqBResult = null;
+
+    RefreshToken.create = async (doc, ...rest) => {
+      // Trigger concurrent Request B right after Request A rotates r1 and before Request A persists child r2
+      if (!intercepted && doc?.familyId === targetFamilyId) {
+        intercepted = true;
+        RefreshToken.create = originalCreate;
+        reqBResult = await jsonRequest(baseUrl, '/auth/refresh', {
+          method: 'POST',
+          body: { refreshToken: r1 },
+        });
+      }
+      return originalCreate(doc, ...rest);
+    };
+
+    try {
+      const reqAResult = await jsonRequest(baseUrl, '/auth/refresh', {
+        method: 'POST',
+        body: { refreshToken: r1 },
+      });
+
+      assert.equal(intercepted, true, 'Expected concurrent race hook to trigger deterministically');
+      assert.equal(reqBResult?.status, 401, 'Replayed Request B must fail with 401');
+      assert.equal(reqBResult?.data?.errorCode, 'INVALID_REFRESH_TOKEN');
+      assert.equal(reqAResult.status, 401, 'In-flight Request A must abort with 401 after concurrent family revocation');
+      assert.equal(reqAResult.data.errorCode, 'INVALID_REFRESH_TOKEN');
+      assert.equal(reqAResult.data.data?.refreshToken, undefined);
+
+      const familyRecords = await RefreshToken.find({ familyId: targetFamilyId }).lean();
+      assert.equal(familyRecords.length, 2, 'Both rotated parent r1 and inserted child r2 records should exist');
+      for (const rec of familyRecords) {
+        assert.ok(rec.revokedAt instanceof Date, 'Every token in compromised family must be revoked');
+        assert.equal(rec.familyRevoked, true, 'Every token in compromised family must carry familyRevoked=true');
+      }
+      const activeCount = await RefreshToken.countDocuments({ familyId: targetFamilyId, revokedAt: null });
+      assert.equal(activeCount, 0, 'Zero unrevoked tokens may remain in the compromised family');
+    } finally {
+      RefreshToken.create = originalCreate;
+    }
+  });
+
+  await runCase('12. REQUIRE_EMAIL_VERIFICATION=true blocks unverified register/login/refresh/protected routes and webhook failures hide account existence', async () => {
+    const { setTestEmailSink } = await import('../server/src/services/emailService.js');
+    const origReqVer = process.env.REQUIRE_EMAIL_VERIFICATION;
+    const origProvider = process.env.EMAIL_PROVIDER;
+    const origWebhookUrl = process.env.EMAIL_WEBHOOK_URL;
+    const origFetch = globalThis.fetch;
+    const captured = [];
+
+    try {
+      // Pre-existing unverified account holding previously issued session tokens (before flag enabled)
+      process.env.REQUIRE_EMAIL_VERIFICATION = 'false';
+      const legacyReg = await jsonRequest(baseUrl, '/auth/register', {
+        method: 'POST',
+        body: { name: 'Legacy Unverified', email: 'legacy.unverified@example.com', password: 'SyntheticPass!1' },
+      });
+      assert.equal(legacyReg.status, 201);
+      const legacyAccess = legacyReg.data.data.accessToken;
+      const legacyRefresh = legacyReg.data.data.refreshToken;
+      assert.ok(legacyAccess && legacyRefresh);
+
+      // Enable email verification enforcement dynamically
+      process.env.REQUIRE_EMAIL_VERIFICATION = 'true';
+      setTestEmailSink((evt) => captured.push(evt));
+
+      // Existing unverified session blocked on protected route AND refresh (which revokes family)
+      const blockedMe = await jsonRequest(baseUrl, '/auth/me', { token: legacyAccess });
+      assert.equal(blockedMe.status, 403);
+      assert.equal(blockedMe.data.errorCode, 'EMAIL_NOT_VERIFIED');
+
+      const blockedRefresh = await jsonRequest(baseUrl, '/auth/refresh', {
+        method: 'POST',
+        body: { refreshToken: legacyRefresh },
+      });
+      assert.equal(blockedRefresh.status, 403);
+      assert.equal(blockedRefresh.data.errorCode, 'EMAIL_NOT_VERIFIED');
+
+      // Registration with verification required issues NO access or refresh token
+      const strictEmail = 'strict.verified@example.com';
+      const strictReg = await jsonRequest(baseUrl, '/auth/register', {
+        method: 'POST',
+        body: { name: 'Strict User', email: strictEmail, password: 'SyntheticPass!1' },
+      });
+      assert.equal(strictReg.status, 201);
+      assert.equal(strictReg.data.data.verificationRequired, true);
+      assert.equal(strictReg.data.data.accessToken, null);
+      assert.equal(strictReg.data.data.refreshToken, null);
+
+      const unverifiedLogin = await jsonRequest(baseUrl, '/auth/login', {
+        method: 'POST',
+        body: { email: strictEmail, password: 'SyntheticPass!1' },
+      });
+      assert.equal(unverifiedLogin.status, 403);
+      assert.equal(unverifiedLogin.data.errorCode, 'EMAIL_NOT_VERIFIED');
+
+      // Verify email token activates login, refresh, and protected access
+      const verifyEvt = [...captured].reverse().find((e) => e.to === strictEmail && e.type === 'email_verification');
+      assert.ok(verifyEvt?.token);
+      const verifyRes = await jsonRequest(baseUrl, '/auth/verify-email', {
+        method: 'POST',
+        body: { token: verifyEvt.token },
+      });
+      assert.equal(verifyRes.status, 200);
+
+      const verifiedLogin = await jsonRequest(baseUrl, '/auth/login', {
+        method: 'POST',
+        body: { email: strictEmail, password: 'SyntheticPass!1' },
+      });
+      assert.equal(verifiedLogin.status, 200);
+      const strictAccess = verifiedLogin.data.data.accessToken;
+      const strictRefresh = verifiedLogin.data.data.refreshToken;
+      assert.equal((await jsonRequest(baseUrl, '/auth/me', { token: strictAccess })).status, 200);
+
+      // Refresh works while verified
+      const refreshOk = await jsonRequest(baseUrl, '/auth/refresh', {
+        method: 'POST',
+        body: { refreshToken: strictRefresh },
+      });
+      assert.equal(refreshOk.status, 200);
+      const nextRefresh = refreshOk.data.data.refreshToken;
+
+      // Changing email revokes session and blocks access until new email is verified
+      const updateEmail = await jsonRequest(baseUrl, '/users/profile', {
+        method: 'PUT',
+        token: strictAccess,
+        body: { email: 'strict.changed@example.com' },
+      });
+      assert.equal(updateEmail.status, 200);
+      assert.equal((await jsonRequest(baseUrl, '/auth/me', { token: strictAccess })).status, 401);
+      assert.equal((await jsonRequest(baseUrl, '/auth/refresh', { method: 'POST', body: { refreshToken: nextRefresh } })).status, 401);
+
+      // Webhook timeout/failure during forgot-password returns uniform 200 for existing & non-existent emails
+      process.env.EMAIL_PROVIDER = 'webhook';
+      process.env.EMAIL_WEBHOOK_URL = 'https://webhook.example.test/send';
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes('webhook.example.test')) {
+          return { ok: false, status: 502 };
+        }
+        return origFetch(url, init);
+      };
+
+      const resetExisting = await jsonRequest(baseUrl, '/auth/forgot-password', {
+        method: 'POST',
+        body: { email: 'strict.changed@example.com' },
+      });
+      const resetMissing = await jsonRequest(baseUrl, '/auth/forgot-password', {
+        method: 'POST',
+        body: { email: 'nonexistent.user@example.com' },
+      });
+      assert.equal(resetExisting.status, 200);
+      assert.equal(resetMissing.status, 200);
+      assert.equal(resetExisting.data.message, resetMissing.data.message);
+    } finally {
+      setTestEmailSink(null);
+      globalThis.fetch = origFetch;
+      if (origReqVer === undefined) delete process.env.REQUIRE_EMAIL_VERIFICATION;
+      else process.env.REQUIRE_EMAIL_VERIFICATION = origReqVer;
+      if (origProvider === undefined) delete process.env.EMAIL_PROVIDER;
+      else process.env.EMAIL_PROVIDER = origProvider;
+      if (origWebhookUrl === undefined) delete process.env.EMAIL_WEBHOOK_URL;
+      else process.env.EMAIL_WEBHOOK_URL = origWebhookUrl;
+    }
   });
 
   console.log('======================================================================');

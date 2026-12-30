@@ -1,5 +1,6 @@
 import User from '../models/User.js';
 import ApiError from '../utils/ApiError.js';
+import authService, { isEmailVerificationRequired } from '../services/authService.js';
 import { success } from '../utils/responseHelper.js';
 
 export const getProfile = async (req, res, next) => {
@@ -16,9 +17,33 @@ export const updateProfile = async (req, res, next) => {
     const user = await User.findById(req.user._id);
 
     if (name) user.name = name;
-    if (email) user.email = email;
+    let emailChanged = false;
+    if (email) {
+      const normalized = email.trim().toLowerCase();
+      if (normalized !== user.email) {
+        const existing = await User.findOne({ email: normalized, _id: { $ne: user._id } });
+        if (existing) {
+          throw new ApiError(400, 'Email already in use', 'DUPLICATE_KEY_ERROR');
+        }
+        user.email = normalized;
+        user.isEmailVerified = false;
+        user.emailVerifiedAt = null;
+        emailChanged = true;
+      }
+    }
+
+    const verificationRequired = emailChanged && isEmailVerificationRequired();
+    if (verificationRequired) {
+      user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+    }
 
     await user.save();
+
+    if (verificationRequired) {
+      await authService.revokeUserRefreshTokens(user._id, 'email_changed');
+      await authService.requestEmailVerification({ userId: user._id }).catch(() => {});
+    }
+
     res.status(200).json(success('Profile updated successfully', user));
   } catch (error) {
     next(error);
@@ -28,19 +53,20 @@ export const updateProfile = async (req, res, next) => {
 export const changePassword = async (req, res, next) => {
   try {
     const { currentPassword, newPassword } = req.body;
-    const user = await User.findById(req.user._id);
-
-    // we need to access passwordHash, so we re-fetch with passwordHash
     const userWithPwd = await User.findById(req.user._id).select('+passwordHash');
 
-    if (!(await userWithPwd.comparePassword(currentPassword))) {
+    if (!userWithPwd || !(await userWithPwd.comparePassword(currentPassword))) {
       throw new ApiError(400, 'Incorrect current password', 'INCORRECT_PASSWORD');
     }
 
     userWithPwd.passwordHash = newPassword;
+    userWithPwd.tokenVersion = (userWithPwd.tokenVersion ?? 0) + 1;
+    userWithPwd.passwordChangedAt = new Date();
     await userWithPwd.save();
 
-    res.status(200).json(success('Password updated successfully'));
+    await authService.revokeUserRefreshTokens(userWithPwd._id, 'password_changed');
+
+    res.status(200).json(success('Password updated successfully. Please log in again.'));
   } catch (error) {
     next(error);
   }

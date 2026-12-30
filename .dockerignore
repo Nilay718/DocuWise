@@ -1,0 +1,33 @@
+# Dependencies & virtual environments
+node_modules/
+*/node_modules/
+ai-service/venv/
+ai-service/.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!.env.docker.example
+
+# Runtime data, uploads & caches
+server/uploads/*
+!server/uploads/.gitkeep
+ai-service/qdrant_data/
+ai-service/chroma_data/
+ai-service/bm25_data/
+*.sqlite*
+logs/
+*.log
+
+# Build outputs, tests, docs & unused assets
+client/dist/
+docs/
+tests/
+ai-service/test_*.py
+ai-service/test_fixtures/
+ai-service/tessdata/osd.traineddata
+.git/

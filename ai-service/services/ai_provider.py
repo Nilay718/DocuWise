@@ -17,11 +17,19 @@ class GeminiProvider(AIProvider):
     HTTP_TIMEOUT_MS = 35000
     MAX_RETRY_ATTEMPTS = 2
 
-    def __init__(self, api_key: str, model: str):
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        http_timeout_ms: int = None,
+        max_retry_attempts: int = None,
+    ):
+        timeout_ms = int(http_timeout_ms) if http_timeout_ms is not None else self.HTTP_TIMEOUT_MS
+        retry_attempts = int(max_retry_attempts) if max_retry_attempts is not None else self.MAX_RETRY_ATTEMPTS
         self.http_options = types.HttpOptions(
-            timeout=self.HTTP_TIMEOUT_MS,
+            timeout=timeout_ms,
             retry_options=types.HttpRetryOptions(
-                attempts=self.MAX_RETRY_ATTEMPTS,
+                attempts=retry_attempts,
                 initial_delay=1.0,
                 max_delay=3.0,
             ),
@@ -96,7 +104,12 @@ def get_ai_provider() -> AIProvider:
     if provider_name == "gemini":
         if not settings.GEMINI_API_KEY:
             raise ValueError("GEMINI_API_KEY is not set")
-        return GeminiProvider(settings.GEMINI_API_KEY, settings.GEMINI_MODEL)
+        return GeminiProvider(
+            settings.GEMINI_API_KEY,
+            settings.GEMINI_MODEL,
+            http_timeout_ms=getattr(settings, "GEMINI_HTTP_TIMEOUT_MS", GeminiProvider.HTTP_TIMEOUT_MS),
+            max_retry_attempts=getattr(settings, "GEMINI_MAX_RETRY_ATTEMPTS", GeminiProvider.MAX_RETRY_ATTEMPTS),
+        )
     
     elif provider_name == "groq":
         if not settings.GROQ_API_KEY:

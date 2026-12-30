@@ -48,8 +48,10 @@ async def health_check():
         version="1.0.0",
         services={
             "embedding_model": "loaded" if embedding_loaded else "not_loaded",
+            "embedding_version": _embedding_service.index_version,
             "vector_store": f"connected ({collection_status})" if vector_connected else "disconnected",
             "ocr": "available" if ocr_available else "unavailable",
+            "ocr_languages": _ocr_service.get_configured_languages(),
             "llm": llm_status,
         }
     )

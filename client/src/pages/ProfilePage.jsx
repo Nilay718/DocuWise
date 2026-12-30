@@ -1,13 +1,17 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { User, Shield, Calendar, Lock, Save, Loader, Eye, EyeOff } from 'lucide-react';
+import { User, Shield, Calendar, Lock, Save, Loader, Eye, EyeOff, MailCheck, AlertCircle } from 'lucide-react';
 import Card from '../components/common/Card';
 import Button from '../components/common/Button';
 import api from '../api/axiosClient';
+import { authApi } from '../api/authApi';
+import { MIN_PASSWORD_LENGTH, validatePasswordUpdate } from '../utils/authValidation';
 import toast from 'react-hot-toast';
 
 const ProfilePage = () => {
-  const { user, setUser } = useAuth();
+  const { user, setUser, logout } = useAuth();
+  const navigate = useNavigate();
   const [name, setName] = useState(user?.name || '');
   const [email, setEmail] = useState(user?.email || '');
   const [saving, setSaving] = useState(false);
@@ -18,6 +22,8 @@ const ProfilePage = () => {
   const [changingPw, setChangingPw] = useState(false);
   const [showCurrent, setShowCurrent] = useState(false);
   const [showNew, setShowNew] = useState(false);
+  const [sendingVerification, setSendingVerification] = useState(false);
+  const [verificationRequested, setVerificationRequested] = useState(false);
 
   const getInitials = (n) => (n ? n.split(' ').map(w => w[0]).join('').toUpperCase().slice(0, 2) : 'U');
 
@@ -45,26 +51,44 @@ const ProfilePage = () => {
 
   const handleChangePassword = async (e) => {
     e.preventDefault();
-    if (newPassword.length < 6) return toast.error('Password must be at least 6 characters');
-    if (newPassword !== confirmPassword) return toast.error('Passwords do not match');
+    const check = validatePasswordUpdate({ newPassword, confirmPassword });
+    if (!check.valid) return toast.error(check.error);
     setChangingPw(true);
     try {
       await api.put('/users/password', { currentPassword, newPassword });
-      toast.success('Password changed');
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      toast.success('Password updated. Please sign in again.');
+      if (logout) {
+        await logout();
+        navigate('/login', { replace: true });
+      }
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to change password');
     }
     setChangingPw(false);
   };
 
+  const handleRequestVerification = async () => {
+    if (!user?.email) return;
+    setSendingVerification(true);
+    try {
+      await authApi.requestVerification(user.email);
+      setVerificationRequested(true);
+      toast.success('Verification request submitted');
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to request email verification');
+    } finally {
+      setSendingVerification(false);
+    }
+  };
+
   const pwStrength = (pw) => {
     if (!pw) return { label: '', color: '', scale: 0 };
     let score = 0;
-    if (pw.length >= 6) score++;
-    if (pw.length >= 10) score++;
+    if (pw.length >= MIN_PASSWORD_LENGTH) score++;
+    if (pw.length >= 12) score++;
     if (/[A-Z]/.test(pw)) score++;
     if (/[0-9]/.test(pw)) score++;
     if (/[^A-Za-z0-9]/.test(pw)) score++;
@@ -111,6 +135,27 @@ const ProfilePage = () => {
                   ? new Date(user.createdAt).toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
                   : 'Recently'}
               </span>
+              {user?.isEmailVerified ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-medium bg-[#ECFDF5] text-[#15803D] border-[#16A34A]/25 dark:bg-[#132A22] dark:text-[#5CD693] dark:border-[#34D399]/25">
+                  <MailCheck className="h-3 w-3" strokeWidth={1.5} />
+                  Email verified
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-2">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-medium bg-[#FEF3C7] text-[#92400E] border-[#D97706]/25 dark:bg-[#2B2111] dark:text-[#FBBF24] dark:border-[#F59E0B]/25">
+                    <AlertCircle className="h-3 w-3" strokeWidth={1.5} />
+                    Email unverified
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleRequestVerification}
+                    disabled={sendingVerification || verificationRequested}
+                    className="text-xs font-medium text-[#1E40AF] hover:underline dark:text-[#7FA4F0] disabled:opacity-60"
+                  >
+                    {verificationRequested ? 'Verification requested' : sendingVerification ? 'Sending...' : 'Verify email'}
+                  </button>
+                </span>
+              )}
             </div>
           </div>
         </div>

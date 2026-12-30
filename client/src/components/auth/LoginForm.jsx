@@ -60,6 +60,15 @@ const LoginForm = () => {
         required
       />
 
+      <div className="flex justify-end -mt-2">
+        <Link
+          to="/forgot-password"
+          className="text-xs font-medium text-[#1E40AF] hover:text-[#1D3A9E] dark:text-[#7FA4F0] dark:hover:text-[#9CB9F5]"
+        >
+          Forgot password?
+        </Link>
+      </div>
+
       <Button type="submit" className="w-full" size="lg" isLoading={isLoading}>
         Sign in
       </Button>

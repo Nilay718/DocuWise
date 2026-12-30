@@ -15,6 +15,7 @@ dotenv.config({ path: path.resolve('server/.env') });
 
 // Override UPLOAD_DIR before importing server config so disk tests stay strictly isolated
 const tempUploadRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'docuwise_uploads_test_'));
+process.env.QUEUE_DRIVER = 'inline';
 process.env.UPLOAD_DIR = tempUploadRoot;
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test_jwt_secret_key_for_admin_delete';
 process.env.JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'test_refresh_secret_key_for_admin_delete';

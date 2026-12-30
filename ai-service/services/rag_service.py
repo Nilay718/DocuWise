@@ -401,19 +401,19 @@ class RAGService:
                     score_threshold=settings.SEMANTIC_SCORE_THRESHOLD
                 )
 
-                bm25_results = []
-                if effective_allowed_ids is not None or not owner_id:
-                    bm25_results = self.bm25_service.search(
-                        query=scoped_query if matched_filename_docs else retrieval_query,
-                        allowed_document_ids=effective_allowed_ids,
-                        top_k=15
-                    )
+                bm25_results = self.bm25_service.search(
+                    query=scoped_query if matched_filename_docs else retrieval_query,
+                    allowed_document_ids=effective_allowed_ids,
+                    owner_id=owner_id,
+                    top_k=15
+                )
 
                 # Near-match identifier/handle clarification before falling back or abstaining
                 if not clarification_resolved and identifier_tokens and not bm25_results:
                     near_candidates = self.bm25_service.find_identifier_candidates(
                         retrieval_query,
                         allowed_document_ids=effective_allowed_ids,
+                        owner_id=owner_id,
                         limit=3
                     )
                     if near_candidates:
@@ -1208,6 +1208,7 @@ Result:"""
             bm25_hits = self.bm25_service.search(
                 query=query,
                 allowed_document_ids=[doc_id],
+                owner_id=owner_id,
                 top_k=per_doc_k,
             )
             if bm25_hits and dense_hits:

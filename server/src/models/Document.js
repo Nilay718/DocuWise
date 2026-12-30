@@ -8,7 +8,14 @@ const documentSchema = new mongoose.Schema({
   },
   originalFilename: { type: String, required: true },
   storedFilename: { type: String, required: true },
-  filePath: { type: String, required: true },
+  filePath: { type: String, default: null },
+  storageProvider: {
+    type: String,
+    enum: ['local', 's3'],
+    default: 'local'
+  },
+  storageKey: { type: String, default: null },
+  storageBucket: { type: String, default: null },
   mimeType: { type: String },
   fileType: { type: String },
   fileSize: { type: Number },
@@ -34,11 +41,23 @@ const documentSchema = new mongoose.Schema({
   ocrStatus: { type: String },
   pageCount: { type: Number },
   chunkCount: { type: Number },
+  embeddingModel: { type: String, default: null },
+  embeddingDimensions: { type: Number, default: null },
+  indexVersion: { type: String, default: null },
+  indexedCollection: { type: String, default: null },
   processingError: { type: String },
   processedAt: { type: Date }
 }, { timestamps: true });
 
 documentSchema.index({ owner: 1, status: 1 });
+documentSchema.index({ owner: 1, createdAt: -1 });
+documentSchema.index({ owner: 1, status: 1, createdAt: -1 });
+documentSchema.index({ owner: 1, fileType: 1 });
+documentSchema.index({ owner: 1, category: 1 });
+documentSchema.index({ owner: 1, predictedCategory: 1 });
+documentSchema.index({ owner: 1, storageProvider: 1 });
+documentSchema.index({ storageProvider: 1, _id: 1 });
+documentSchema.index({ status: 1, indexVersion: 1, _id: 1 });
 documentSchema.index({ category: 1 });
 documentSchema.index({ title: 'text', 'metadata.keywords': 'text', extractedText: 'text' });
 

@@ -14,6 +14,7 @@ dotenv.config({ path: path.resolve('server/.env') });
 
 const tempUploadRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'docuwise_p05_uploads_'));
 
+process.env.QUEUE_DRIVER = 'inline';
 process.env.UPLOAD_DIR = tempUploadRoot;
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test_jwt_secret_key_p05_processing';
 process.env.JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'test_refresh_secret_key_p05_processing';

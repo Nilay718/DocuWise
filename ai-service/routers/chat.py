@@ -31,14 +31,16 @@ async def chat(request: ChatRequest):
             request.time_context.model_dump()
             if request.time_context else None
         )
-        result = await rag_service.answer(
-            question=request.question,
-            allowed_document_ids=request.allowed_document_ids,
-            chat_history=request.chat_history,
-            pending_clarification=request.pending_clarification,
-            document_catalog=catalog_payload,
-            time_context=time_ctx_payload,
-        )
+        with rag_service.bm25_service.request_scope():
+            result = await rag_service.answer(
+                question=request.question,
+                allowed_document_ids=request.allowed_document_ids,
+                owner_id=request.owner_id,
+                chat_history=request.chat_history,
+                pending_clarification=request.pending_clarification,
+                document_catalog=catalog_payload,
+                time_context=time_ctx_payload,
+            )
 
         if result.get('error_code') or result.get('error'):
             status_code = int(result.get('error_status') or 503)

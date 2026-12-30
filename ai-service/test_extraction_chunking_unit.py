@@ -118,11 +118,13 @@ async def test_process_pipeline_failure_atomicity(temp_dir: str):
     orig_client = vs_module._qdrant_client
     orig_bm25_docs = dict(BM25Service.get_instance()._documents)
     orig_key = vs_module.get_settings().AI_SERVICE_API_KEY
+    orig_upload_dir = os.environ.get("UPLOAD_DIR")
     orig_classify = processing_router.classification_service.classify
     orig_metadata = processing_router.metadata_service.extract
     orig_embed = processing_router.embedding_service.generate_batch
 
     try:
+        os.environ["UPLOAD_DIR"] = temp_dir
         vs_module.get_settings().AI_SERVICE_API_KEY = "test-internal-key"
         vs_module._qdrant_client = QdrantClient(path=os.path.join(temp_dir, "qdrant"))
         vector_store = processing_router.vector_store
@@ -229,6 +231,10 @@ async def test_process_pipeline_failure_atomicity(temp_dir: str):
         processing_router.metadata_service.extract = orig_metadata
         processing_router.embedding_service.generate_batch = orig_embed
         vs_module.get_settings().AI_SERVICE_API_KEY = orig_key
+        if orig_upload_dir is None:
+            os.environ.pop("UPLOAD_DIR", None)
+        else:
+            os.environ["UPLOAD_DIR"] = orig_upload_dir
         vs_module._qdrant_client = orig_client
         BM25Service.get_instance().rebuild_from_documents(orig_bm25_docs)
 

@@ -1,25 +1,44 @@
-const getAllowedOrigins = () => {
-  const configured = process.env.CORS_ORIGIN;
-  if (!configured || configured === '*') return '*';
-  if (configured.includes(',')) {
-    return configured.split(',').map((o) => o.trim()).filter(Boolean);
-  }
-  return configured;
+import config, { parseCorsOrigins } from './index.js';
+import ApiError from '../utils/ApiError.js';
+
+export const createCorsOptions = (rawOriginOverride = null) => {
+  const resolveConfigured = () => {
+    const raw = rawOriginOverride !== null
+      ? rawOriginOverride
+      : (process.env.CORS_ORIGIN ?? config.cors.origin ?? 'http://localhost:5173');
+    return parseCorsOrigins(raw);
+  };
+
+  return {
+    origin: (origin, callback) => {
+      // Allow same-origin or non-browser calls that do not send an Origin header
+      if (!origin) {
+        return callback(null, true);
+      }
+
+      const { origins, hasWildcard } = resolveConfigured();
+      if (hasWildcard || origins.length === 0) {
+        // Never reflect wildcard origins alongside credentials: true
+        return callback(new ApiError(403, 'Origin not allowed by CORS', 'CORS_NOT_ALLOWED'));
+      }
+
+      let normalizedOrigin;
+      try {
+        normalizedOrigin = new URL(origin).origin;
+      } catch {
+        return callback(new ApiError(403, 'Invalid CORS origin', 'CORS_NOT_ALLOWED'));
+      }
+
+      if (origins.includes(normalizedOrigin)) {
+        return callback(null, true);
+      }
+
+      return callback(new ApiError(403, 'Origin not allowed by CORS', 'CORS_NOT_ALLOWED'));
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    credentials: true,
+  };
 };
 
-export const corsOptions = {
-  origin: (origin, callback) => {
-    const allowed = getAllowedOrigins();
-    // Allow non-browser requests (e.g. mobile apps, curl, server-to-server) or wildcard
-    if (!origin || allowed === '*') {
-      return callback(null, true);
-    }
-    if (Array.isArray(allowed)) {
-      return callback(null, allowed.includes(origin));
-    }
-    return callback(null, allowed === origin);
-  },
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
-  credentials: true,
-};
+export const corsOptions = createCorsOptions();

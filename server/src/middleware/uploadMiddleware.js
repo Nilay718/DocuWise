@@ -1,20 +1,21 @@
+import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import ApiError from '../utils/ApiError.js';
 import config from '../config/index.js';
-
-const ALLOWED_MIME_TYPES = {
-  'application/pdf': 'pdf',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
-  'text/plain': 'txt',
-  'image/jpeg': 'jpg',
-  'image/png': 'png',
-};
+import logger from '../utils/logger.js';
+import { checkMimeAndExtensionMatch, validateUploadedFile } from '../utils/fileValidation.js';
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    cb(null, config.upload?.dir || path.resolve('./uploads'));
+    const destDir = process.env.UPLOAD_DIR ? path.resolve(process.env.UPLOAD_DIR) : (config.upload?.dir || path.resolve('./uploads'));
+    try {
+      fs.mkdirSync(destDir, { recursive: true });
+      cb(null, destDir);
+    } catch (mkdirErr) {
+      cb(mkdirErr);
+    }
   },
   filename: (req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
@@ -24,10 +25,11 @@ const storage = multer.diskStorage({
 });
 
 const fileFilter = (req, file, cb) => {
-  if (ALLOWED_MIME_TYPES[file.mimetype]) {
+  const match = checkMimeAndExtensionMatch(file.mimetype, file.originalname);
+  if (match.ok) {
     cb(null, true);
   } else {
-    cb(new ApiError(400, `File type ${file.mimetype} is not supported. Allowed: PDF, DOCX, TXT, JPG, PNG`, 'INVALID_FILE_TYPE'), false);
+    cb(new ApiError(400, match.error, match.errorCode), false);
   }
 };
 
@@ -39,5 +41,41 @@ const upload = multer({
   },
 });
 
-export const uploadSingle = upload.single('document');
+const rawUploadSingle = upload.single('document');
+
+const cleanupRejectedFile = async (filePath) => {
+  if (!filePath) return;
+  try {
+    await fs.promises.unlink(filePath);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      logger.warn(`Failed to clean up rejected upload ${filePath}: ${err.message}`);
+    }
+  }
+};
+
+export const uploadSingle = (req, res, next) => {
+  rawUploadSingle(req, res, async (err) => {
+    if (err) {
+      return next(err);
+    }
+    if (!req.file) {
+      return next();
+    }
+
+    try {
+      const verified = await validateUploadedFile(req.file.path, {
+        expectedMimeType: req.file.mimetype,
+        originalFilename: req.file.originalname,
+      });
+      req.file.verifiedFileType = verified.fileType;
+      req.file.verifiedMimeType = verified.mimeType;
+      return next();
+    } catch (validationErr) {
+      await cleanupRejectedFile(req.file.path);
+      return next(validationErr);
+    }
+  });
+};
+
 export default upload;

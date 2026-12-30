@@ -1,12 +1,17 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from rank_bm25 import BM25Okapi
 import math
 import re
 import threading
 import unicodedata
 from typing import Optional
+from config import get_settings
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+_request_corpus_cache: ContextVar[Optional[dict]] = ContextVar("bm25_request_corpus_cache", default=None)
 
 class BM25Service:
     """BM25 keyword search index for hybrid retrieval.
@@ -29,13 +34,157 @@ class BM25Service:
             cls._instance = cls()
         return cls._instance
     
-    def __init__(self):
+    def __init__(self, vector_store=None, shared_qdrant: Optional[bool] = None):
         self._lock = threading.RLock()
-        self._documents = {}  # doc_id -> list of chunks
+        self._documents = {}  # doc_id -> list of chunks (local/memory mode)
+        self._doc_owners = {}  # doc_id -> owner_id (local/memory mode)
         self._index = None
         self._corpus = []  # flattened list of all chunks for BM25
         self._corpus_metadata = []  # parallel metadata array
         self._dirty = True  # flag to rebuild index
+        self._vector_store = vector_store
+        self._shared_qdrant_override = shared_qdrant
+
+    def _get_vector_store(self):
+        if self._vector_store is None:
+            from services.vector_store import VectorStore
+            self._vector_store = VectorStore()
+        return self._vector_store
+
+    def uses_qdrant_source(self) -> bool:
+        """Return True when BM25 queries should read live scoped chunks from shared Qdrant."""
+        if self._shared_qdrant_override is not None:
+            return bool(self._shared_qdrant_override)
+        settings = get_settings()
+        backend = (getattr(settings, "BM25_BACKEND", "auto") or "auto").strip().lower()
+        if backend == "qdrant":
+            return True
+        if backend == "memory":
+            return False
+        return (getattr(settings, "QDRANT_MODE", "local") or "local").strip().lower() == "server"
+
+    @contextmanager
+    def request_scope(self):
+        """Per-request cache scope so spelling/search/candidate steps query Qdrant at most once per request."""
+        existing = _request_corpus_cache.get()
+        if existing is not None:
+            yield existing
+            return
+        cache = {"by_id": {}, "by_owner": {}, "all_docs": None}
+        token = _request_corpus_cache.set(cache)
+        try:
+            yield cache
+        finally:
+            _request_corpus_cache.reset(token)
+
+    @staticmethod
+    def _filter_chunks_by_owner(docs_by_id: dict, owner_id: Optional[str]) -> dict:
+        if not owner_id:
+            return docs_by_id or {}
+        target_owner = str(owner_id)
+        filtered = {}
+        for doc_id, chunks in (docs_by_id or {}).items():
+            owned_chunks = [c for c in (chunks or []) if str(c.get('owner_id') or '') == target_owner]
+            if owned_chunks:
+                filtered[doc_id] = owned_chunks
+        return filtered
+
+    def _load_qdrant_documents(
+        self,
+        allowed_document_ids: Optional[list[str]] = None,
+        owner_id: Optional[str] = None,
+    ) -> dict:
+        if allowed_document_ids is not None and len(allowed_document_ids) == 0:
+            return {}
+
+        cache = _request_corpus_cache.get()
+        vs = self._get_vector_store()
+
+        if allowed_document_ids is None:
+            normalized_owner = str(owner_id).strip() if owner_id else None
+            if not normalized_owner:
+                # Fail closed in shared Qdrant mode when neither owner_id nor document scope is given
+                return {}
+            if cache is not None and normalized_owner in cache["by_owner"]:
+                return cache["by_owner"][normalized_owner]
+            docs = vs.get_chunks_for_owner(normalized_owner)
+            if cache is not None:
+                cache["by_owner"][normalized_owner] = docs
+                cache["by_id"].update(docs)
+            return docs
+
+        ordered_ids = list(dict.fromkeys(str(doc_id) for doc_id in allowed_document_ids if doc_id))
+        if not ordered_ids:
+            return {}
+
+        if cache is not None:
+            missing_ids = [doc_id for doc_id in ordered_ids if doc_id not in cache["by_id"]]
+            if missing_ids:
+                fetched = vs.get_chunks_for_documents(missing_ids)
+                for doc_id in missing_ids:
+                    cache["by_id"][doc_id] = fetched.get(doc_id, [])
+            docs = {
+                doc_id: cache["by_id"][doc_id]
+                for doc_id in ordered_ids
+                if cache["by_id"].get(doc_id)
+            }
+            return self._filter_chunks_by_owner(docs, owner_id)
+
+        docs = vs.get_chunks_for_documents(ordered_ids)
+        return self._filter_chunks_by_owner(docs, owner_id)
+
+    def _build_bm25_components(self, documents_by_id: dict):
+        """Build BM25Okapi + Lucene-positive IDF and parallel metadata for any document map."""
+        corpus = []
+        corpus_metadata = []
+
+        for doc_id, chunks in (documents_by_id or {}).items():
+            doc_id_str = str(doc_id)
+            fallback_owner = self._doc_owners.get(doc_id_str)
+            for chunk in chunks:
+                text = chunk.get('text', '')
+                if not text:
+                    continue
+                corpus.append(self._tokenize(text))
+                corpus_metadata.append({
+                    'document_id': doc_id_str,
+                    'owner_id': str(chunk['owner_id']) if chunk.get('owner_id') else fallback_owner,
+                    'chunk_index': chunk.get('chunk_index', 0),
+                    'page_number': chunk.get('page_number'),
+                    'text': text,
+                    'metadata': chunk.get('metadata', {})
+                })
+
+        if not corpus:
+            return None, [], []
+
+        index = BM25Okapi(corpus)
+        # Apply Lucene-style strictly positive IDF so small corpora and terms
+        # appearing in >= 50% of chunks never receive zero or negative IDF.
+        n_docs = index.corpus_size
+        doc_freq = {}
+        for doc_tf in index.doc_freqs:
+            for term in doc_tf:
+                doc_freq[term] = doc_freq.get(term, 0) + 1
+        for term in list(index.idf.keys()):
+            freq = doc_freq.get(term, 0)
+            index.idf[term] = math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
+
+        return index, corpus, corpus_metadata
+
+    def _get_active_components(
+        self,
+        allowed_document_ids: Optional[list[str]] = None,
+        owner_id: Optional[str] = None,
+    ):
+        if self.uses_qdrant_source():
+            docs_by_id = self._load_qdrant_documents(allowed_document_ids, owner_id=owner_id)
+            return self._build_bm25_components(docs_by_id)
+
+        with self._lock:
+            if self._dirty:
+                self._rebuild_index()
+            return self._index, self._corpus, self._corpus_metadata
     
     def _tokenize(self, text: str) -> list[str]:
         """Unicode-safe and code-preserving tokenizer.
@@ -94,96 +243,107 @@ class BM25Service:
         self,
         query: str,
         allowed_document_ids: list[str] = None,
+        owner_id: str = None,
         limit: int = 3
     ) -> list[dict]:
         """
-        Find near-match handles/codes inside allowed_document_ids when an exact identifier
+        Find near-match handles/codes inside allowed_document_ids/owner_id when an exact identifier
         or handle lookup misses (for example, 'nilayranjan_09' -> '@_nilayranjan_09').
-        Strictly respects allowed_document_ids ownership filtering.
+        Strictly respects allowed_document_ids and owner_id ownership filtering.
         """
         if allowed_document_ids is not None and len(allowed_document_ids) == 0:
             return []
 
-        with self._lock:
-            if self._dirty:
-                self._rebuild_index()
+        index, corpus, corpus_metadata = self._get_active_components(allowed_document_ids, owner_id=owner_id)
+        if not corpus_metadata or index is None:
+            return []
 
-            if not self._corpus_metadata:
-                return []
+        query_tokens = [
+            t for t in self._tokenize(query)
+            if self.is_identifier_token(t) or (len(t) >= 6 and '_' not in t and t.isalnum())
+        ]
+        if not query_tokens:
+            return []
 
-            query_tokens = [
-                t for t in self._tokenize(query)
-                if self.is_identifier_token(t) or (len(t) >= 6 and '_' not in t and t.isalnum())
-            ]
-            if not query_tokens:
-                return []
+        allowed_set = set(allowed_document_ids) if allowed_document_ids is not None else None
+        target_owner = str(owner_id) if owner_id else None
+        surface_re = re.compile(r'[@#]?[A-Za-z0-9_][A-Za-z0-9_./-]{2,}')
+        seen_candidates: dict[str, dict] = {}
 
-            allowed_set = set(allowed_document_ids) if allowed_document_ids is not None else None
-            surface_re = re.compile(r'[@#]?[A-Za-z0-9_][A-Za-z0-9_./-]{2,}')
-            seen_candidates: dict[str, dict] = {}
+        for meta in corpus_metadata:
+            doc_id = meta.get('document_id')
+            if allowed_set is not None and doc_id not in allowed_set:
+                continue
+            if target_owner is not None and str(meta.get('owner_id') or '') != target_owner:
+                continue
 
-            for meta in self._corpus_metadata:
-                doc_id = meta.get('document_id')
-                if allowed_set is not None and doc_id not in allowed_set:
+            text = meta.get('text', '')
+            if not text:
+                continue
+
+            for raw_tok in surface_re.findall(text):
+                raw_clean = raw_tok.rstrip('.,;:!?)]}\'"')
+                if not raw_clean:
+                    continue
+                raw_lower = raw_clean.lower()
+                cand_core = raw_lower.lstrip('@#_')
+                if len(cand_core) < 4:
                     continue
 
-                text = meta.get('text', '')
-                if not text:
-                    continue
-
-                for raw_tok in surface_re.findall(text):
-                    raw_clean = raw_tok.rstrip('.,;:!?)]}\'"')
-                    if not raw_clean:
+                for q_tok in query_tokens:
+                    q_lower = q_tok.lower()
+                    q_core = q_lower.lstrip('@#_')
+                    if len(q_core) < 4:
                         continue
-                    raw_lower = raw_clean.lower()
-                    cand_core = raw_lower.lstrip('@#_')
-                    if len(cand_core) < 4:
+                    if raw_lower == q_lower:
                         continue
 
-                    for q_tok in query_tokens:
-                        q_lower = q_tok.lower()
-                        q_core = q_lower.lstrip('@#_')
-                        if len(q_core) < 4:
-                            continue
-                        if raw_lower == q_lower:
-                            continue
-
-                        is_near_match = (
-                            cand_core == q_core
-                            or (
-                                self.is_identifier_token(q_tok)
-                                and len(q_core) >= 6
-                                and (
-                                    cand_core.startswith(q_core)
-                                    or cand_core.endswith(q_core)
-                                    or f"_{q_core}" in raw_lower
-                                )
+                    is_near_match = (
+                        cand_core == q_core
+                        or (
+                            self.is_identifier_token(q_tok)
+                            and len(q_core) >= 6
+                            and (
+                                cand_core.startswith(q_core)
+                                or cand_core.endswith(q_core)
+                                or f"_{q_core}" in raw_lower
                             )
                         )
-                        if is_near_match and raw_lower not in seen_candidates:
-                            seen_candidates[raw_lower] = {
-                                'candidate': raw_clean,
-                                'document_id': doc_id,
-                                'page_number': meta.get('page_number'),
-                            }
-                            if len(seen_candidates) >= limit:
-                                return list(seen_candidates.values())
+                    )
+                    if is_near_match and raw_lower not in seen_candidates:
+                        seen_candidates[raw_lower] = {
+                            'candidate': raw_clean,
+                            'document_id': doc_id,
+                            'page_number': meta.get('page_number'),
+                        }
+                        if len(seen_candidates) >= limit:
+                            return list(seen_candidates.values())
 
-            return list(seen_candidates.values())
+        return list(seen_candidates.values())
     
-    def index_document(self, document_id: str, chunks: list[dict]):
+    def index_document(self, document_id: str, chunks: list[dict], owner_id: Optional[str] = None):
         """Add document chunks to the BM25 index."""
+        if self.uses_qdrant_source():
+            return
         with self._lock:
-            self._documents[document_id] = chunks
+            doc_key = str(document_id)
+            if owner_id:
+                self._doc_owners[doc_key] = str(owner_id)
+            self._documents[doc_key] = chunks
             self._dirty = True
     
     def get_document_chunks(self, document_id: str, limit: int = 2) -> list[dict]:
         """Return ordered indexed chunks for a specific document_id."""
-        with self._lock:
-            chunks = list(self._documents.get(str(document_id), []))
+        doc_key = str(document_id)
+        if self.uses_qdrant_source():
+            docs = self._load_qdrant_documents([doc_key])
+            chunks = list(docs.get(doc_key, []))
+        else:
+            with self._lock:
+                chunks = list(self._documents.get(doc_key, []))
         chunks.sort(key=lambda c: (c.get('chunk_index') is None, c.get('chunk_index') or 0))
         return [{
-            'document_id': str(document_id),
+            'document_id': doc_key,
             'chunk_index': c.get('chunk_index', i),
             'page_number': c.get('page_number'),
             'text': c.get('text', ''),
@@ -194,16 +354,33 @@ class BM25Service:
     def remove_document(self, document_id: str):
         """Remove document from the index."""
         with self._lock:
-            if document_id in self._documents:
-                del self._documents[document_id]
+            doc_key = str(document_id)
+            self._doc_owners.pop(doc_key, None)
+            if doc_key in self._documents:
+                del self._documents[doc_key]
                 self._dirty = True
 
     def remove_documents(self, document_ids: list[str], rebuild: bool = True) -> dict:
         """Remove multiple documents from BM25 and optionally rebuild the index immediately."""
+        if self.uses_qdrant_source():
+            with self._lock:
+                self._documents.clear()
+                self._doc_owners.clear()
+                self._index = None
+                self._corpus = []
+                self._corpus_metadata = []
+                self._dirty = False
+            return {
+                'removed_documents': len({str(d) for d in (document_ids or []) if d}),
+                'remaining_documents': 0,
+                'rebuilt': True,
+            }
+
         with self._lock:
             target_ids = {str(doc_id) for doc_id in (document_ids or []) if doc_id}
             removed = 0
             for doc_id in target_ids:
+                self._doc_owners.pop(doc_id, None)
                 if doc_id in self._documents:
                     del self._documents[doc_id]
                     removed += 1
@@ -223,8 +400,22 @@ class BM25Service:
 
     def rebuild_from_documents(self, documents_by_id: dict) -> dict:
         """Replace in-memory BM25 corpus from an authoritative document-chunk mapping and rebuild."""
+        if self.uses_qdrant_source():
+            total_chunks = sum(len(c) for c in (documents_by_id or {}).values())
+            return {
+                'indexed_documents': len(documents_by_id or {}),
+                'indexed_chunks': total_chunks,
+                'mode': 'qdrant_shared',
+            }
+
         with self._lock:
             self._documents = dict(documents_by_id or {})
+            self._doc_owners = {}
+            for doc_id, chunks in self._documents.items():
+                for chunk in (chunks or []):
+                    if isinstance(chunk, dict) and chunk.get('owner_id'):
+                        self._doc_owners[str(doc_id)] = str(chunk['owner_id'])
+                        break
             self._dirty = True
             self._rebuild_index()
             return {
@@ -235,35 +426,7 @@ class BM25Service:
     def _rebuild_index(self):
         """Rebuild the BM25 index from all documents."""
         with self._lock:
-            self._corpus = []
-            self._corpus_metadata = []
-            
-            for doc_id, chunks in self._documents.items():
-                for chunk in chunks:
-                    self._corpus.append(self._tokenize(chunk['text']))
-                    self._corpus_metadata.append({
-                        'document_id': doc_id,
-                        'chunk_index': chunk.get('chunk_index', 0),
-                        'page_number': chunk.get('page_number'),
-                        'text': chunk['text'],
-                        'metadata': chunk.get('metadata', {})
-                    })
-            
-            if self._corpus:
-                self._index = BM25Okapi(self._corpus)
-                # Apply Lucene-style strictly positive IDF so small corpora and terms
-                # appearing in >= 50% of chunks never receive zero or negative IDF.
-                n_docs = self._index.corpus_size
-                doc_freq = {}
-                for doc_tf in self._index.doc_freqs:
-                    for term in doc_tf:
-                        doc_freq[term] = doc_freq.get(term, 0) + 1
-                for term in list(self._index.idf.keys()):
-                    freq = doc_freq.get(term, 0)
-                    self._index.idf[term] = math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
-            else:
-                self._index = None
-            
+            self._index, self._corpus, self._corpus_metadata = self._build_bm25_components(self._documents)
             self._dirty = False
     
     @staticmethod
@@ -328,9 +491,10 @@ class BM25Service:
     def resolve_query_spelling(
         self,
         query: str,
-        allowed_document_ids: list[str] = None
+        allowed_document_ids: list[str] = None,
+        owner_id: str = None,
     ) -> tuple[str, dict[str, str]]:
-        """Resolve unambiguous OOV alphabetic typos against allowed_document_ids only.
+        """Resolve unambiguous OOV alphabetic typos against allowed_document_ids/owner_id only.
 
         Strictly preserves owner isolation (never inspects other users' documents),
         exact-match precedence, stopwords, and exact identifiers/codes.
@@ -342,162 +506,170 @@ class BM25Service:
 
         normalized_query = unicodedata.normalize('NFKC', query)
 
-        with self._lock:
-            if self._dirty:
-                self._rebuild_index()
+        index, corpus, corpus_metadata = self._get_active_components(allowed_document_ids, owner_id=owner_id)
+        if index is None or not corpus:
+            return query, {}
 
-            if self._index is None or not self._corpus:
-                return query, {}
+        allowed_set = set(allowed_document_ids) if allowed_document_ids is not None else None
+        target_owner = str(owner_id) if owner_id else None
+        owner_vocab: set[str] = set()
+        for i, meta in enumerate(corpus_metadata):
+            if allowed_set is not None and meta.get('document_id') not in allowed_set:
+                continue
+            if target_owner is not None and str(meta.get('owner_id') or '') != target_owner:
+                continue
+            owner_vocab.update(index.doc_freqs[i].keys())
 
-            allowed_set = set(allowed_document_ids) if allowed_document_ids is not None else None
-            owner_vocab: set[str] = set()
-            for i, meta in enumerate(self._corpus_metadata):
-                if allowed_set is not None and meta.get('document_id') not in allowed_set:
-                    continue
-                owner_vocab.update(self._index.doc_freqs[i].keys())
+        if not owner_vocab:
+            return query, {}
 
-            if not owner_vocab:
-                return query, {}
+        vocab_by_script: dict[str, list[str]] = {}
+        for vtok in owner_vocab:
+            vscript = self._alpha_script(vtok)
+            if vscript:
+                vocab_by_script.setdefault(vscript, []).append(vtok)
 
-            vocab_by_script: dict[str, list[str]] = {}
-            for vtok in owner_vocab:
-                vscript = self._alpha_script(vtok)
-                if vscript:
-                    vocab_by_script.setdefault(vscript, []).append(vtok)
+        replacements: dict[str, str] = {}
+        span_replacements: list[tuple[int, int, str]] = []
 
-            replacements: dict[str, str] = {}
-            span_replacements: list[tuple[int, int, str]] = []
+        for match in re.finditer(r'[^\s,;:"\'()\[\]{}!?<>]+', normalized_query):
+            raw_span = match.group(0)
+            raw_tok = raw_span.strip('-/.')
+            if not raw_tok:
+                continue
+            lead_trim = len(raw_span) - len(raw_span.lstrip('-/.'))
+            trail_trim = len(raw_span) - len(raw_span.rstrip('-/.'))
+            span_start = match.start() + lead_trim
+            span_end = match.end() - trail_trim
+            tok = raw_tok.lower()
+            if (
+                tok in self._STOPWORDS
+                or tok in owner_vocab
+                or self.is_identifier_token(tok)
+            ):
+                continue
 
-            for match in re.finditer(r'[^\s,;:"\'()\[\]{}!?<>]+', normalized_query):
-                raw_span = match.group(0)
-                raw_tok = raw_span.strip('-/.')
-                if not raw_tok:
-                    continue
-                lead_trim = len(raw_span) - len(raw_span.lstrip('-/.'))
-                trail_trim = len(raw_span) - len(raw_span.rstrip('-/.'))
-                span_start = match.start() + lead_trim
-                span_end = match.end() - trail_trim
-                tok = raw_tok.lower()
-                if (
-                    tok in self._STOPWORDS
-                    or tok in owner_vocab
-                    or self.is_identifier_token(tok)
-                ):
-                    continue
+            tok_script = self._alpha_script(tok)
+            if not tok_script:
+                continue
 
-                tok_script = self._alpha_script(tok)
-                if not tok_script:
-                    continue
+            if tok in replacements:
+                cand = replacements[tok]
+            else:
+                tok_len = len(tok)
+                # Conservative bounds: dist<=1 for len 4..6; allow dist<=2 only for longer tokens (>=7).
+                max_dist = 1 if tok_len <= 6 else 2
+                candidates_pool = vocab_by_script.get(tok_script, [])
+                dist1_matches: list[str] = []
+                dist2_matches: list[str] = []
 
-                if tok in replacements:
-                    cand = replacements[tok]
-                else:
-                    tok_len = len(tok)
-                    # Conservative bounds: dist<=1 for len 4..6; allow dist<=2 only for longer tokens (>=7).
-                    max_dist = 1 if tok_len <= 6 else 2
-                    candidates_pool = vocab_by_script.get(tok_script, [])
-                    dist1_matches: list[str] = []
-                    dist2_matches: list[str] = []
-
-                    for cand_tok in candidates_pool:
-                        if abs(len(cand_tok) - tok_len) > max_dist:
-                            continue
-                        if tok_len == 4:
-                            # Guard short 4-char tokens against cross-prefix false positives (e.g. gita vs sita).
-                            same_prefix = cand_tok[0] == tok[0]
-                            head_swap = len(cand_tok) >= 2 and cand_tok[0] == tok[1] and cand_tok[1] == tok[0]
-                            if not (same_prefix or head_swap):
-                                continue
-
-                        d = self._damerau_levenshtein(tok, cand_tok, max_dist)
-                        if d == 1:
-                            dist1_matches.append(cand_tok)
-                        elif d == 2 and tok_len >= 7 and len(cand_tok) >= 6 and cand_tok[0] == tok[0]:
-                            dist2_matches.append(cand_tok)
-
-                    if dist1_matches:
-                        best_matches = dist1_matches
-                    elif dist2_matches:
-                        best_matches = dist2_matches
-                    else:
-                        best_matches = []
-
-                    # Refuse to guess silently if multiple equally plausible candidates exist.
-                    if len(best_matches) != 1:
+                for cand_tok in candidates_pool:
+                    if abs(len(cand_tok) - tok_len) > max_dist:
                         continue
+                    if tok_len == 4:
+                        # Guard short 4-char tokens against cross-prefix false positives (e.g. gita vs sita).
+                        same_prefix = cand_tok[0] == tok[0]
+                        head_swap = len(cand_tok) >= 2 and cand_tok[0] == tok[1] and cand_tok[1] == tok[0]
+                        if not (same_prefix or head_swap):
+                            continue
 
-                    cand = best_matches[0]
-                    replacements[tok] = cand
+                    d = self._damerau_levenshtein(tok, cand_tok, max_dist)
+                    if d == 1:
+                        dist1_matches.append(cand_tok)
+                    elif d == 2 and tok_len >= 7 and len(cand_tok) >= 6 and cand_tok[0] == tok[0]:
+                        dist2_matches.append(cand_tok)
 
-                formatted = cand.capitalize() if (tok_script == 'LATIN' and raw_tok[:1].isupper()) else cand
-                span_replacements.append((span_start, span_end, formatted))
+                if dist1_matches:
+                    best_matches = dist1_matches
+                elif dist2_matches:
+                    best_matches = dist2_matches
+                else:
+                    best_matches = []
 
-            if not span_replacements:
-                return query, {}
+                # Refuse to guess silently if multiple equally plausible candidates exist.
+                if len(best_matches) != 1:
+                    continue
 
-            parts = []
-            cursor = 0
-            for start, end, rep in span_replacements:
-                parts.append(normalized_query[cursor:start])
-                parts.append(rep)
-                cursor = end
-            parts.append(normalized_query[cursor:])
-            return ''.join(parts), replacements
+                cand = best_matches[0]
+                replacements[tok] = cand
 
-    def search(self, query: str, allowed_document_ids: list[str] = None, top_k: int = 20) -> list[dict]:
+            formatted = cand.capitalize() if (tok_script == 'LATIN' and raw_tok[:1].isupper()) else cand
+            span_replacements.append((span_start, span_end, formatted))
+
+        if not span_replacements:
+            return query, {}
+
+        parts = []
+        cursor = 0
+        for start, end, rep in span_replacements:
+            parts.append(normalized_query[cursor:start])
+            parts.append(rep)
+            cursor = end
+        parts.append(normalized_query[cursor:])
+        return ''.join(parts), replacements
+
+    def search(
+        self,
+        query: str,
+        allowed_document_ids: list[str] = None,
+        owner_id: str = None,
+        top_k: int = 20,
+    ) -> list[dict]:
         """Search using BM25 ranking."""
         if allowed_document_ids is not None and len(allowed_document_ids) == 0:
             return []
 
-        with self._lock:
-            if self._dirty:
-                self._rebuild_index()
-            
-            if self._index is None or not self._corpus:
-                return []
-            
-            tokenized_query = self._tokenize(query)
-            if not tokenized_query:
-                return []
+        index, corpus, corpus_metadata = self._get_active_components(allowed_document_ids, owner_id=owner_id)
+        if index is None or not corpus:
+            return []
 
-            meaningful_tokens = [t for t in tokenized_query if t not in self._STOPWORDS]
-            effective_query = meaningful_tokens or tokenized_query
+        tokenized_query = self._tokenize(query)
+        if not tokenized_query:
+            return []
 
-            scores = self._index.get_scores(effective_query)
-            identifier_tokens = self.extract_query_identifiers(query)
-            
-            # Build results with scores
-            results = []
-            exact_identifier_results = []
-            for i, score in enumerate(scores):
-                if score <= 0:
-                    continue
-                meta = self._corpus_metadata[i]
-                
-                # Filter by allowed documents
-                if allowed_document_ids is not None and meta['document_id'] not in allowed_document_ids:
-                    continue
+        meaningful_tokens = [t for t in tokenized_query if t not in self._STOPWORDS]
+        effective_query = meaningful_tokens or tokenized_query
 
-                item = {
-                    'document_id': meta['document_id'],
-                    'chunk_index': meta['chunk_index'],
-                    'page_number': meta['page_number'],
-                    'text': meta['text'],
-                    'metadata': meta.get('metadata', {}),
-                    'score': float(score)
-                }
-                results.append(item)
+        scores = index.get_scores(effective_query)
+        identifier_tokens = self.extract_query_identifiers(query)
 
-                if identifier_tokens:
-                    chunk_terms = self._index.doc_freqs[i]
-                    if any(tok in chunk_terms for tok in identifier_tokens):
-                        exact_identifier_results.append(item)
+        allowed_set = set(allowed_document_ids) if allowed_document_ids is not None else None
+        target_owner = str(owner_id) if owner_id else None
 
-            # When the query names explicit code/identifier tokens, never silently degrade
-            # to sub-token partial matches (e.g. 'TEST-9900-0001' -> 'test') if the exact code misses.
+        # Build results with scores
+        results = []
+        exact_identifier_results = []
+        for i, score in enumerate(scores):
+            if score <= 0:
+                continue
+            meta = corpus_metadata[i]
+
+            # Filter by allowed documents and owner
+            if allowed_set is not None and meta['document_id'] not in allowed_set:
+                continue
+            if target_owner is not None and str(meta.get('owner_id') or '') != target_owner:
+                continue
+
+            item = {
+                'document_id': meta['document_id'],
+                'chunk_index': meta['chunk_index'],
+                'page_number': meta['page_number'],
+                'text': meta['text'],
+                'metadata': meta.get('metadata', {}),
+                'score': float(score)
+            }
+            results.append(item)
+
             if identifier_tokens:
-                results = exact_identifier_results
-            
-            # Sort by score descending
-            results.sort(key=lambda x: x['score'], reverse=True)
-            return results[:top_k]
+                chunk_terms = index.doc_freqs[i]
+                if any(tok in chunk_terms for tok in identifier_tokens):
+                    exact_identifier_results.append(item)
+
+        # When the query names explicit code/identifier tokens, never silently degrade
+        # to sub-token partial matches (e.g. 'TEST-9900-0001' -> 'test') if the exact code misses.
+        if identifier_tokens:
+            results = exact_identifier_results
+
+        # Sort by score descending
+        results.sort(key=lambda x: x['score'], reverse=True)
+        return results[:top_k]

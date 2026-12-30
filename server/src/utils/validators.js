@@ -1,32 +1,90 @@
 import Joi from 'joi';
 import { isValidLocale, isValidTimeZone } from './timeContext.js';
 
+export const escapeRegex = (value = '') => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+export const ALLOWED_DOCUMENT_STATUSES = [
+  'uploaded',
+  'pending',
+  'processing',
+  'processed',
+  'completed',
+  'failed',
+];
+
+export const ALLOWED_DOCUMENT_CATEGORIES = [
+  'Academic',
+  'Administrative',
+  'Legal',
+  'Financial',
+  'Finance',
+  'Research',
+  'Notice',
+  'Report',
+  'Invoice',
+  'Technical',
+  'Medical',
+  'Other',
+];
+
+export const ALLOWED_DOCUMENT_SORT_VALUES = [
+  'createdAt',
+  '-createdAt',
+  'updatedAt',
+  '-updatedAt',
+  'title',
+  '-title',
+  'fileSize',
+  '-fileSize',
+  'status',
+  '-status',
+];
+
+export const ALLOWED_DOCUMENT_SORT_BY = ['createdAt', 'updatedAt', 'title', 'fileSize', 'status'];
+const ALLOWED_DOCUMENT_FILE_TYPE_TOKENS = new Set(['pdf', 'docx', 'txt', 'jpg', 'jpeg', 'png', 'image', 'images']);
+
 // Auth schemas
 export const authSchemas = {
   register: Joi.object({
-    name: Joi.string().min(2).max(100).required(),
-    email: Joi.string().email().required(),
-    password: Joi.string().min(6).max(128).required()
-  }),
+    name: Joi.string().trim().min(2).max(100).required(),
+    email: Joi.string().trim().email().required(),
+    password: Joi.string().min(8).max(128).required()
+  }).unknown(false),
   login: Joi.object({
-    email: Joi.string().email().required(),
+    email: Joi.string().trim().email().required(),
     password: Joi.string().required()
-  }),
+  }).unknown(false),
   refreshToken: Joi.object({
-    refreshToken: Joi.string().required()
-  })
+    refreshToken: Joi.string().trim().min(1).required()
+  }).unknown(false),
+  logout: Joi.object({
+    refreshToken: Joi.string().trim().min(1).optional()
+  }).unknown(false),
+  forgotPassword: Joi.object({
+    email: Joi.string().trim().email().required()
+  }).unknown(false),
+  resetPassword: Joi.object({
+    token: Joi.string().trim().min(16).max(512).required(),
+    newPassword: Joi.string().min(8).max(128).required()
+  }).unknown(false),
+  requestVerification: Joi.object({
+    email: Joi.string().trim().email().optional()
+  }).unknown(false),
+  verifyEmail: Joi.object({
+    token: Joi.string().trim().min(16).max(512).required()
+  }).unknown(false),
 };
 
 // User schemas
 export const userSchemas = {
   updateProfile: Joi.object({
-    name: Joi.string().min(2).max(100),
-    email: Joi.string().email()
-  }),
+    name: Joi.string().trim().min(2).max(100),
+    email: Joi.string().trim().email()
+  }).min(1).unknown(false),
   changePassword: Joi.object({
     currentPassword: Joi.string().required(),
-    newPassword: Joi.string().min(6).max(128).required()
-  })
+    newPassword: Joi.string().min(8).max(128).required()
+  }).unknown(false)
 };
 
 // Shared ObjectId param schema
@@ -35,10 +93,39 @@ export const objectIdParamSchema = Joi.object({
 });
 
 // Document schemas
+export const documentListQuerySchema = Joi.object({
+  status: Joi.string().trim().valid(...ALLOWED_DOCUMENT_STATUSES),
+  category: Joi.string().trim().valid(...ALLOWED_DOCUMENT_CATEGORIES),
+  fileType: Joi.string()
+    .trim()
+    .allow('')
+    .max(100)
+    .custom((value, helpers) => {
+      if (!value) return value;
+      const tokens = value
+        .split(',')
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean);
+      if (tokens.length === 0 || tokens.some((t) => !ALLOWED_DOCUMENT_FILE_TYPE_TOKENS.has(t))) {
+        return helpers.error('any.invalid');
+      }
+      return tokens.join(',');
+    }, 'Allowed document fileType filter')
+    .messages({ 'any.invalid': 'Invalid fileType filter' }),
+  search: Joi.string().allow('').max(200),
+  dateFrom: Joi.date(),
+  dateTo: Joi.date(),
+  page: Joi.number().integer().min(1).max(10000).default(1),
+  limit: Joi.number().integer().min(1).max(100).default(10),
+  sort: Joi.string().trim().valid(...ALLOWED_DOCUMENT_SORT_VALUES),
+  sortBy: Joi.string().trim().valid(...ALLOWED_DOCUMENT_SORT_BY),
+  sortOrder: Joi.string().valid('asc', 'desc'),
+}).unknown(false);
+
 export const updateDocumentSchema = Joi.object({
   title: Joi.string().trim().min(1).max(255),
   description: Joi.string().allow('', null).max(1000),
-  category: Joi.string().allow('', null).max(100)
+  category: Joi.string().allow('', null).valid(...ALLOWED_DOCUMENT_CATEGORIES, '', null).max(100)
 }).min(1).unknown(false);
 
 export const summarizeDocumentSchema = Joi.object({

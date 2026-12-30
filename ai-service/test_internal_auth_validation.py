@@ -22,6 +22,7 @@ TEMP_QDRANT_DIR = tempfile.TemporaryDirectory()
 os.environ["AI_SERVICE_API_KEY"] = SYNTHETIC_INTERNAL_KEY
 os.environ["GEMINI_API_KEY"] = SYNTHETIC_GEMINI_KEY
 os.environ["QDRANT_PATH"] = TEMP_QDRANT_DIR.name
+os.environ["UPLOAD_DIR"] = TEMP_QDRANT_DIR.name
 
 import config as app_config
 app_config.get_settings.cache_clear()
@@ -54,7 +55,7 @@ async def test_missing_invalid_and_wrong_internal_api_key_rejected():
         ("post", "/chat", {"question": "What does DocuWise do?", "allowed_document_ids": []}),
         ("post", "/chat/summarize", {"document_id": "doc_1", "text": "Sample text"}),
         ("post", "/search", {"query": "test", "search_type": "keyword", "allowed_document_ids": []}),
-        ("post", "/process", {"document_id": "doc_1", "file_path": "a.txt", "file_type": "txt", "original_filename": "a.txt", "owner_id": "u1"}),
+        ("post", "/process", {"document_id": "doc_1", "file_path": os.path.join(TEMP_QDRANT_DIR.name, "a.txt"), "file_type": "txt", "original_filename": "a.txt", "owner_id": "u1"}),
         ("delete", "/process/doc_1", None),
         ("post", "/process/cleanup-user", {"owner_id": "u1", "document_ids": ["doc_1"]}),
     ]
@@ -335,7 +336,7 @@ async def test_invalid_ids_types_oversized_time_context_and_unexpected_fields():
                  patch.object(processing_router.bm25_service, "index_document"):
                 r_node_proc = await client.post("/process", json={
                     "document_id": "6b0f168de8d82444f1c451e2",
-                    "file_path": "/tmp/fake_upload.txt",
+                    "file_path": os.path.join(TEMP_QDRANT_DIR.name, "fake_upload.txt"),
                     "file_type": "txt",
                     "original_filename": "Vendor_Test_Document.txt",
                     "owner_id": "6ab9fb753af5f6b10e62a98f",
@@ -452,7 +453,7 @@ async def test_runtime_errors_sanitized_without_leaking_secrets_or_traces():
             assert body["error"] == "Unable to process your question right now. Please try again."
             assert_no_secrets_or_trace(res.text)
 
-            r_search = await client.post("/search", json={"query": "Hello", "search_type": "keyword"}, headers=hdr)
+            r_search = await client.post("/search", json={"query": "Hello", "search_type": "keyword", "allowed_document_ids": []}, headers=hdr)
             assert r_search.status_code == 500
             b_search = r_search.json()
             assert b_search["success"] is False
@@ -471,7 +472,7 @@ async def test_runtime_errors_sanitized_without_leaking_secrets_or_traces():
 
             r_proc = await client.post("/process", json={
                 "document_id": "doc_1",
-                "file_path": "/tmp/file.txt",
+                "file_path": os.path.join(TEMP_QDRANT_DIR.name, "file.txt"),
                 "file_type": "txt",
                 "original_filename": "file.txt",
                 "owner_id": "u1",

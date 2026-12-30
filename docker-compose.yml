@@ -1,0 +1,282 @@
+services:
+  mongodb:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - docuwise-net
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    networks:
+      - docuwise-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  qdrant:
+    image: qdrant/qdrant:v1.21.0
+    restart: unless-stopped
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be configured}
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks:
+      - docuwise-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && cat <&3 | grep -q '200 OK'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  ai-service:
+    build:
+      context: ./ai-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      AI_SERVICE_API_KEY: ${AI_SERVICE_API_KEY:?AI_SERVICE_API_KEY must be configured}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://api:5000}
+      AI_PROVIDER: ${AI_PROVIDER:-gemini}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.0-flash}
+      GEMINI_HTTP_TIMEOUT_MS: ${GEMINI_HTTP_TIMEOUT_MS:-35000}
+      GEMINI_MAX_RETRY_ATTEMPTS: ${GEMINI_MAX_RETRY_ATTEMPTS:-2}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.1-70b-versatile}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-fastembed}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-384}
+      OCR_LANGUAGES: ${OCR_LANGUAGES:-hin+eng}
+      OCR_VALIDATE_ON_STARTUP: ${OCR_VALIDATE_ON_STARTUP:-true}
+      QDRANT_MODE: server
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be configured}
+      QDRANT_TIMEOUT: ${QDRANT_TIMEOUT:-15}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      AI_REQUIRE_DISTRIBUTED_LOCK: ${AI_REQUIRE_DISTRIBUTED_LOCK:-true}
+      AI_PROCESS_LOCK_TTL_MS: ${AI_PROCESS_LOCK_TTL_MS:-180000}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-docuwise_chunks}
+      QDRANT_COLLECTION_VERSION: ${QDRANT_COLLECTION_VERSION:-}
+      BM25_BACKEND: ${BM25_BACKEND:-auto}
+      MAX_CHUNK_SIZE: ${MAX_CHUNK_SIZE:-800}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-150}
+      MAX_CONTEXT_TOKENS: ${MAX_CONTEXT_TOKENS:-3000}
+      SEMANTIC_SCORE_THRESHOLD: ${SEMANTIC_SCORE_THRESHOLD:-0.45}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.1}
+      UPLOAD_DIR: /app/uploads
+      MAX_FILE_SIZE: ${MAX_FILE_SIZE:-52428800}
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
+      S3_TIMEOUT: ${S3_TIMEOUT:-30}
+    volumes:
+      - docuwise_uploads:/app/uploads
+      - ai_model_cache:/app/.cache
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - docuwise-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import json, sys, urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5); d=json.loads(r.read()); svcs=d.get('services', {}); sys.exit(0 if r.status==200 and svcs.get('embedding_model')=='loaded' and str(svcs.get('vector_store','')).startswith('connected') else 1)",
+        ]
+      interval: 15s
+      timeout: 8s
+      retries: 8
+      start_period: 90s
+
+  api:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "${API_PORT:-5000}:5000"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 5000
+      MONGODB_URI: mongodb://mongodb:27017/docuwise
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      QUEUE_DRIVER: bullmq
+      INGESTION_QUEUE_NAME: ${INGESTION_QUEUE_NAME:-docuwise-document-ingestion}
+      INGESTION_WORKER_CONCURRENCY: ${INGESTION_WORKER_CONCURRENCY:-2}
+      INGESTION_JOB_ATTEMPTS: ${INGESTION_JOB_ATTEMPTS:-4}
+      INGESTION_BACKOFF_MS: ${INGESTION_BACKOFF_MS:-5000}
+      INGESTION_LOCK_DURATION_MS: ${INGESTION_LOCK_DURATION_MS:-180000}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be configured}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be configured}
+      JWT_ACCESS_EXPIRY: ${JWT_ACCESS_EXPIRY:-15m}
+      JWT_REFRESH_EXPIRY: ${JWT_REFRESH_EXPIRY:-7d}
+      AI_SERVICE_URL: http://ai-service:8000
+      AI_SERVICE_API_KEY: ${AI_SERVICE_API_KEY:?AI_SERVICE_API_KEY must be configured}
+      AI_REQUEST_TIMEOUT_MS: ${AI_REQUEST_TIMEOUT_MS:-90000}
+      AI_PROCESS_TIMEOUT_MS: ${AI_PROCESS_TIMEOUT_MS:-150000}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      UPLOAD_DIR: /app/uploads
+      MAX_FILE_SIZE: ${MAX_FILE_SIZE:-52428800}
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
+      S3_KEY_PREFIX: ${S3_KEY_PREFIX:-documents}
+      S3_TIMEOUT_MS: ${S3_TIMEOUT_MS:-30000}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-none}
+      EMAIL_FROM: ${EMAIL_FROM:-noreply@docuwise.local}
+      EMAIL_WEBHOOK_URL: ${EMAIL_WEBHOOK_URL:-}
+      EMAIL_WEBHOOK_TOKEN: ${EMAIL_WEBHOOK_TOKEN:-}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:5173}
+      PASSWORD_RESET_EXPIRY_MINUTES: ${PASSWORD_RESET_EXPIRY_MINUTES:-15}
+      EMAIL_VERIFICATION_EXPIRY_HOURS: ${EMAIL_VERIFICATION_EXPIRY_HOURS:-24}
+      REQUIRE_EMAIL_VERIFICATION: ${REQUIRE_EMAIL_VERIFICATION:-false}
+      RATE_LIMIT_STORE: ${RATE_LIMIT_STORE:-redis}
+      RATE_LIMIT_REDIS_PREFIX: ${RATE_LIMIT_REDIS_PREFIX:-docuwise:rl:}
+      RATE_LIMIT_GENERAL_FAILURE_POLICY: ${RATE_LIMIT_GENERAL_FAILURE_POLICY:-fail-open}
+      RATE_LIMIT_AUTH_FAILURE_POLICY: ${RATE_LIMIT_AUTH_FAILURE_POLICY:-fail-closed}
+      RATE_LIMIT_AI_FAILURE_POLICY: ${RATE_LIMIT_AI_FAILURE_POLICY:-fail-closed}
+      RATE_LIMIT_WINDOW_MS: ${RATE_LIMIT_WINDOW_MS:-900000}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-100}
+      AUTH_RATE_LIMIT_WINDOW_MS: ${AUTH_RATE_LIMIT_WINDOW_MS:-900000}
+      AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-20}
+      AI_RATE_LIMIT_WINDOW_MS: ${AI_RATE_LIMIT_WINDOW_MS:-900000}
+      AI_RATE_LIMIT_MAX: ${AI_RATE_LIMIT_MAX:-30}
+    volumes:
+      - docuwise_uploads:/app/uploads
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+    networks:
+      - docuwise-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:5000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  worker:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    command: ["node", "src/workers/documentIngestionWorker.js"]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      MONGODB_URI: mongodb://mongodb:27017/docuwise
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      QUEUE_DRIVER: bullmq
+      INGESTION_QUEUE_NAME: ${INGESTION_QUEUE_NAME:-docuwise-document-ingestion}
+      INGESTION_WORKER_CONCURRENCY: ${INGESTION_WORKER_CONCURRENCY:-2}
+      INGESTION_JOB_ATTEMPTS: ${INGESTION_JOB_ATTEMPTS:-4}
+      INGESTION_BACKOFF_MS: ${INGESTION_BACKOFF_MS:-5000}
+      INGESTION_LOCK_DURATION_MS: ${INGESTION_LOCK_DURATION_MS:-180000}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be configured}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be configured}
+      AI_SERVICE_URL: http://ai-service:8000
+      AI_SERVICE_API_KEY: ${AI_SERVICE_API_KEY:?AI_SERVICE_API_KEY must be configured}
+      AI_REQUEST_TIMEOUT_MS: ${AI_REQUEST_TIMEOUT_MS:-90000}
+      AI_PROCESS_TIMEOUT_MS: ${AI_PROCESS_TIMEOUT_MS:-150000}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      UPLOAD_DIR: /app/uploads
+      MAX_FILE_SIZE: ${MAX_FILE_SIZE:-52428800}
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
+      S3_KEY_PREFIX: ${S3_KEY_PREFIX:-documents}
+      S3_TIMEOUT_MS: ${S3_TIMEOUT_MS:-30000}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-none}
+      EMAIL_FROM: ${EMAIL_FROM:-noreply@docuwise.local}
+      EMAIL_WEBHOOK_URL: ${EMAIL_WEBHOOK_URL:-}
+      EMAIL_WEBHOOK_TOKEN: ${EMAIL_WEBHOOK_TOKEN:-}
+      REQUIRE_EMAIL_VERIFICATION: ${REQUIRE_EMAIL_VERIFICATION:-false}
+    volumes:
+      - docuwise_uploads:/app/uploads
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+    networks:
+      - docuwise-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const fs=require('fs'),net=require('net'); const cmd=fs.readFileSync('/proc/1/cmdline','utf8'); if(!cmd.includes('documentIngestionWorker.js')) process.exit(1); const u=new URL(process.env.REDIS_URL); const s=net.createConnection({host:u.hostname,port:Number(u.port)||6379},()=>{s.end();process.exit(0)}); s.on('error',()=>process.exit(1)); setTimeout(()=>process.exit(1),3000);",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+networks:
+  docuwise-net:
+    driver: bridge
+
+volumes:
+  mongo_data:
+  redis_data:
+  qdrant_data:
+  docuwise_uploads:
+  ai_model_cache:

@@ -1,13 +1,18 @@
 import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
+import config from './config/index.js';
 import { corsOptions } from './config/cors.js';
 import { generalLimiter } from './middleware/rateLimitMiddleware.js';
 import { errorMiddleware } from './middleware/errorMiddleware.js';
 import routes from './routes/index.js';
+import ApiError from './utils/ApiError.js';
 import { success } from './utils/responseHelper.js';
 
 const app = express();
+
+// Trust proxy strictly from deployment configuration (false by default)
+app.set('trust proxy', config.trustProxy);
 
 // Security middleware
 app.use(helmet());
@@ -15,8 +20,8 @@ app.use(cors(corsOptions));
 app.use(generalLimiter);
 
 // Parsing middleware
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
 // Health Check
 app.get('/api/health', async (req, res) => {
@@ -30,6 +35,11 @@ app.get('/api/health', async (req, res) => {
 
 // API Routes
 app.use('/api', routes);
+
+// Unmatched route JSON 404 fallback
+app.use((req, res, next) => {
+  next(new ApiError(404, 'Route not found', 'ROUTE_NOT_FOUND'));
+});
 
 // Global Error Handler
 app.use(errorMiddleware);

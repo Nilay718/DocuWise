@@ -10,6 +10,7 @@ env/
 .env
 .env.*
 !.env.example
+!.env.docker.example
 !client/.env.example
 !server/.env.example
 !ai-service/.env.example

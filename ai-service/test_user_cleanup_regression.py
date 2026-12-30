@@ -110,6 +110,8 @@ async def run_tests():
         orig_classify = processing_router.classification_service.classify
         orig_metadata = processing_router.metadata_service.extract
         orig_embed_batch = processing_router.embedding_service.generate_batch
+        orig_upload_dir = os.environ.get("UPLOAD_DIR")
+        os.environ["UPLOAD_DIR"] = temp_dir
 
         entered_embed = threading.Event()
         release_embed = threading.Event()
@@ -222,6 +224,10 @@ async def run_tests():
                 processing_router.ingestion_coordinator._blocked_owners.discard("user_race")
                 processing_router.ingestion_coordinator._blocked_owners.discard("user_a")
         finally:
+            if orig_upload_dir is None:
+                os.environ.pop("UPLOAD_DIR", None)
+            else:
+                os.environ["UPLOAD_DIR"] = orig_upload_dir
             processing_router.text_extractor.extract = orig_extract
             processing_router.classification_service.classify = orig_classify
             processing_router.metadata_service.extract = orig_metadata

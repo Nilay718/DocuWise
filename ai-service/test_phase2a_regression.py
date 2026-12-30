@@ -102,6 +102,9 @@ async def test_extracted_text_not_truncated_at_2000_and_empty_doc_safe():
         ef.write("   ")
         empty_path = ef.name
 
+    orig_upload_dir = os.environ.get("UPLOAD_DIR")
+    os.environ["UPLOAD_DIR"] = tempfile.gettempdir()
+
     try:
         auth_headers = {}
         configured_key = (app_config.get_settings().AI_SERVICE_API_KEY or "").strip()
@@ -145,6 +148,10 @@ async def test_extracted_text_not_truncated_at_2000_and_empty_doc_safe():
                 assert res_empty.json()["chunk_count"] == 0
                 assert not mock_add.called, "add_chunks should not be called for 0 chunks"
     finally:
+        if orig_upload_dir is None:
+            os.environ.pop("UPLOAD_DIR", None)
+        else:
+            os.environ["UPLOAD_DIR"] = orig_upload_dir
         for p in (long_path, empty_path):
             if os.path.exists(p):
                 os.remove(p)

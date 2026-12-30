@@ -1,24 +1,39 @@
 import Document from '../models/Document.js';
+import config from '../config/index.js';
 import ApiError from '../utils/ApiError.js';
 import {
-  deleteUploadedFile,
   isTransientHttpError,
+  resolveSafeUploadFilePath,
   withRetry,
 } from '../utils/deletionHelpers.js';
+import { cancelDocumentJob } from '../queues/documentIngestionQueue.js';
 import logger from '../utils/logger.js';
 import aiServiceClient from './aiServiceClient.js';
+import storageService from './storageService.js';
 import { buildFileTypeFilter } from '../utils/queryHelpers.js';
+import {
+  ALLOWED_DOCUMENT_CATEGORIES,
+  ALLOWED_DOCUMENT_SORT_BY,
+  ALLOWED_DOCUMENT_SORT_VALUES,
+  ALLOWED_DOCUMENT_STATUSES,
+  escapeRegex,
+} from '../utils/validators.js';
 
 class DocumentService {
   async createDocument(fileData, userId) {
+    const extFallback = String(fileData.originalname || '').split('.').pop().toLowerCase();
+    const storageProvider = fileData.storageProvider === 's3' ? 's3' : 'local';
     const doc = new Document({
-      title: fileData.originalname.replace(/\.[^/.]+$/, ""),
+      title: String(fileData.originalname || 'Untitled').replace(/\.[^/.]+$/, ''),
       originalFilename: fileData.originalname,
       storedFilename: fileData.filename,
-      fileType: fileData.originalname.split('.').pop().toLowerCase(),
-      mimeType: fileData.mimetype,
+      fileType: fileData.verifiedFileType || extFallback,
+      mimeType: fileData.verifiedMimeType || fileData.mimetype,
       fileSize: fileData.size,
-      filePath: fileData.path,
+      filePath: storageProvider === 'local' ? (fileData.filePath ?? fileData.path ?? null) : null,
+      storageProvider,
+      storageKey: storageProvider === 's3' ? (fileData.storageKey ?? null) : null,
+      storageBucket: storageProvider === 's3' ? (fileData.storageBucket ?? null) : null,
       owner: userId,
       status: 'uploaded',
       aiStatus: 'pending'
@@ -27,28 +42,58 @@ class DocumentService {
   }
 
   async getDocuments(userId, role, query = {}) {
-    // Strictly enforce document ownership
+    // Strictly enforce document ownership & safe query parameters
     const filter = { owner: userId };
-    if (query.status) filter.status = query.status;
-    const fileTypeFilter = buildFileTypeFilter(query.fileType);
-    if (fileTypeFilter !== undefined) filter.fileType = fileTypeFilter;
-    if (query.category) filter.category = query.category;
-    if (query.search) {
-      filter.title = { $regex: query.search, $options: 'i' };
+
+    if (query.status !== undefined && query.status !== '') {
+      if (typeof query.status !== 'string' || !ALLOWED_DOCUMENT_STATUSES.includes(query.status)) {
+        throw new ApiError(400, 'Invalid document status filter', 'VALIDATION_ERROR');
+      }
+      filter.status = query.status;
     }
+
+    if (query.fileType !== undefined && query.fileType !== '') {
+      if (typeof query.fileType !== 'string') {
+        throw new ApiError(400, 'Invalid fileType filter', 'VALIDATION_ERROR');
+      }
+      const fileTypeFilter = buildFileTypeFilter(query.fileType);
+      if (fileTypeFilter !== undefined) filter.fileType = fileTypeFilter;
+    }
+
+    if (query.category !== undefined && query.category !== '') {
+      if (typeof query.category !== 'string' || !ALLOWED_DOCUMENT_CATEGORIES.includes(query.category)) {
+        throw new ApiError(400, 'Invalid document category filter', 'VALIDATION_ERROR');
+      }
+      filter.category = query.category;
+    }
+
+    if (query.search !== undefined && query.search !== '') {
+      if (typeof query.search !== 'string') {
+        throw new ApiError(400, 'Invalid search filter', 'VALIDATION_ERROR');
+      }
+      const escapedSearch = escapeRegex(query.search.trim());
+      if (escapedSearch) {
+        filter.title = { $regex: escapedSearch, $options: 'i' };
+      }
+    }
+
     if (query.dateFrom || query.dateTo) {
       filter.createdAt = {};
       if (query.dateFrom) filter.createdAt.$gte = new Date(query.dateFrom);
       if (query.dateTo) filter.createdAt.$lte = new Date(query.dateTo);
     }
 
-    const page = parseInt(query.page) || 1;
-    const limit = parseInt(query.limit) || 10;
+    const parsedPage = Number.parseInt(query.page, 10);
+    const parsedLimit = Number.parseInt(query.limit, 10);
+    const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.min(parsedPage, 10000) : 1;
+    const limit = Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(parsedLimit, 100) : 10;
     const skip = (page - 1) * limit;
 
     const sort = {};
     if (query.sort) {
-      // Support '-createdAt' prefix notation
+      if (typeof query.sort !== 'string' || !ALLOWED_DOCUMENT_SORT_VALUES.includes(query.sort)) {
+        throw new ApiError(400, 'Invalid sort parameter', 'VALIDATION_ERROR');
+      }
       const sortStr = query.sort;
       if (sortStr.startsWith('-')) {
         sort[sortStr.substring(1)] = -1;
@@ -56,7 +101,10 @@ class DocumentService {
         sort[sortStr] = 1;
       }
     } else if (query.sortBy) {
-      sort[query.sortBy] = query.sortOrder === 'desc' ? -1 : 1;
+      if (typeof query.sortBy !== 'string' || !ALLOWED_DOCUMENT_SORT_BY.includes(query.sortBy)) {
+        throw new ApiError(400, 'Invalid sortBy parameter', 'VALIDATION_ERROR');
+      }
+      sort[query.sortBy] = query.sortOrder === 'asc' ? 1 : -1;
     } else {
       sort.createdAt = -1;
     }
@@ -87,6 +135,38 @@ class DocumentService {
     const uploadDir = options.uploadDir || null;
     const retryBaseDelayMs = Number.isFinite(options.retryBaseDelayMs) ? options.retryBaseDelayMs : 150;
     const fileRetryBaseDelayMs = Number.isFinite(options.fileRetryBaseDelayMs) ? options.fileRetryBaseDelayMs : 75;
+    const ingestionWaitTimeoutMs = Number.isFinite(options.ingestionWaitTimeoutMs) ? options.ingestionWaitTimeoutMs : 15000;
+    const useQueueCoordination = options.cancelDocumentJob || config.ingestion.queueDriver === 'bullmq';
+
+    if (useQueueCoordination) {
+      const cancelJobFn = options.cancelDocumentJob || cancelDocumentJob;
+      try {
+        const cancelRes = await cancelJobFn(doc._id.toString(), {
+          waitForActiveMs: ingestionWaitTimeoutMs,
+          ...(options.queueOptions || {}),
+        });
+        if (cancelRes?.active) {
+          throw new ApiError(
+            503,
+            'Document deletion deferred because processing is still finishing; please retry',
+            'INGESTION_IN_PROGRESS'
+          );
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.errorCode === 'INGESTION_IN_PROGRESS') {
+          throw err;
+        }
+        const maybeActiveInQueue = ['uploaded', 'pending', 'processing'].includes(doc.status);
+        if (maybeActiveInQueue) {
+          throw new ApiError(
+            503,
+            'Cannot delete queued or processing document while the ingestion queue is unavailable; please retry',
+            'QUEUE_UNAVAILABLE'
+          );
+        }
+        logger.warn(`Redis queue unavailable while deleting terminal doc ${doc._id}; proceeding with cleanup: ${err.message}`);
+      }
+    }
 
     // 1. Delete vector embeddings and BM25 chunks in AI service first (with bounded retries).
     // Abort before modifying files or MongoDB so retries remain recoverable and never orphan vectors.
@@ -109,9 +189,14 @@ class DocumentService {
       );
     }
 
-    // 2. Validate path containment and delete file on disk (missing ENOENT files are ignored).
+    // 2. Delete stored object (S3) or validated local file (with retries).
+    // Abort before removing MongoDB metadata so failed deletions remain safely retryable.
+    const activeStorage = options.storageService || storageService;
     try {
-      await deleteUploadedFile(doc, uploadDir, { baseDelayMs: fileRetryBaseDelayMs });
+      await activeStorage.deleteDocumentFile(doc, {
+        uploadDir,
+        retryBaseDelayMs: fileRetryBaseDelayMs,
+      });
     } catch (err) {
       logger.error(`File deletion failed for doc ${doc._id}: ${err.message}`);
       throw new ApiError(
@@ -126,15 +211,19 @@ class DocumentService {
     return doc;
   }
 
-  async getDocumentFile(documentId, userId, role) {
+  async getDocumentFile(documentId, userId, role, options = {}) {
     const doc = await this.getDocumentById(documentId, userId, role);
-    const { existsSync } = await import('fs');
-    const { resolve } = await import('path');
-    const absPath = resolve(doc.filePath);
-    if (!existsSync(absPath)) {
-      throw new ApiError(404, 'File not found on disk', 'FILE_NOT_FOUND');
-    }
-    return doc;
+    const safePath = resolveSafeUploadFilePath(doc, options.uploadDir || null);
+    return { doc, safePath };
+  }
+
+  async getDocumentStream(documentId, userId, role, options = {}) {
+    const doc = await this.getDocumentById(documentId, userId, role);
+    const activeStorage = options.storageService || storageService;
+    const streamData = await activeStorage.getDocumentStream(doc, {
+      uploadDir: options.uploadDir || null,
+    });
+    return { doc, ...streamData };
   }
 
   async updateDocumentStatus(documentId, status, aiStatus, extras = {}) {
@@ -146,6 +235,7 @@ class DocumentService {
     const allowedExtras = [
       'extractedText', 'pageCount', 'chunkCount', 'isOcrProcessed',
       'metadata', 'predictedCategory', 'classificationConfidence',
+      'embeddingModel', 'embeddingDimensions', 'indexVersion', 'indexedCollection',
       'processedAt', 'processingError'
     ];
     for (const key of allowedExtras) {

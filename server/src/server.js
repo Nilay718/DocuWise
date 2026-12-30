@@ -1,7 +1,10 @@
 import 'dotenv/config';
+import mongoose from 'mongoose';
 import app from './app.js';
 import { connectDB } from './config/database.js';
 import config from './config/index.js';
+import { closeRedisConnections } from './config/redis.js';
+import { closeIngestionQueue } from './queues/documentIngestionQueue.js';
 import logger from './utils/logger.js';
 
 const startServer = async () => {
@@ -19,14 +22,37 @@ const startServer = async () => {
       logger.info(`Server running on port ${config.port} in ${config.env} mode`);
     });
 
-    // Graceful shutdown
-    process.on('SIGTERM', () => {
-      logger.info('SIGTERM received. Shutting down gracefully...');
-      server.close(() => {
+    let shutdownPromise = null;
+    const shutdown = (signal) => {
+      if (shutdownPromise) return shutdownPromise;
+      shutdownPromise = (async () => {
+        logger.info(`${signal} received. Shutting down API server gracefully...`);
+        await new Promise((resolve) => server.close(() => resolve()));
+        try {
+          await closeIngestionQueue();
+        } catch (err) {
+          logger.error(`Error closing ingestion queue: ${err?.message || 'Unknown error'}`);
+        }
+        try {
+          await closeRedisConnections();
+        } catch (err) {
+          logger.error(`Error closing Redis connections: ${err?.message || 'Unknown error'}`);
+        }
+        if (mongoose.connection.readyState !== 0) {
+          try {
+            await mongoose.disconnect();
+          } catch (err) {
+            logger.error(`Error disconnecting MongoDB: ${err?.message || 'Unknown error'}`);
+          }
+        }
         logger.info('Process terminated.');
         process.exit(0);
-      });
-    });
+      })();
+      return shutdownPromise;
+    };
+
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    process.on('SIGINT', () => shutdown('SIGINT'));
     
   } catch (error) {
     logger.error('Failed to start server:', error);

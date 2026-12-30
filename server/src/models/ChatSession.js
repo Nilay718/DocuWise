@@ -17,5 +17,8 @@ const chatSessionSchema = new mongoose.Schema({
   isActive: { type: Boolean, default: true }
 }, { timestamps: true });
 
+chatSessionSchema.index({ user: 1, updatedAt: -1 });
+chatSessionSchema.index({ user: 1, isActive: 1, updatedAt: -1 });
+
 const ChatSession = mongoose.model('ChatSession', chatSessionSchema);
 export default ChatSession;
