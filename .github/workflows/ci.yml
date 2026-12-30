@@ -45,6 +45,7 @@ jobs:
     env:
       NODE_ENV: test
       QUEUE_DRIVER: inline
+      MONGODB_URI: mongodb://127.0.0.1:27017/docuwise_ci_unused
       JWT_SECRET: ci_synthetic_jwt_access_secret_min_32_chars_001
       JWT_REFRESH_SECRET: ci_synthetic_jwt_refresh_secret_min_32_chars_002
       AI_SERVICE_API_KEY: ci_synthetic_internal_ai_service_key_001
