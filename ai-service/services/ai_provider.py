@@ -114,7 +114,7 @@ def extract_provider_error_details(exc: Exception) -> tuple[str, int, bool, Opti
         or "servererror" in exc_name
         or "apierror" in exc_name
         or "connecterror" in exc_name
-        or any(tok in msg_lower for tok in ("503", "502", "500", "unavailable", "high demand", "api_key", "connection"))
+        or any(tok in msg_lower for tok in ("503", "502", "500", "unavailable", "high demand", "connection"))
     ):
         return (
             "AI_PROVIDER_UNAVAILABLE",
