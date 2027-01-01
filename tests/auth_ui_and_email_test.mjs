@@ -185,7 +185,9 @@ await runCase('3. Vite SSR renders LoginPage (with Forgot link), ForgotPasswordP
       { modulePath: '/src/pages/RegisterPage.jsx', route: '/register', expectedSubstrings: ['Create account'] },
       { modulePath: '/src/pages/ForgotPasswordPage.jsx', route: '/forgot-password', expectedSubstrings: ['Reset password', 'Send reset instructions'] },
       { modulePath: '/src/pages/ResetPasswordPage.jsx', route: '/reset-password?token=' + 't'.repeat(24), expectedSubstrings: ['Choose a new password', 'At least 8 characters'] },
-      { modulePath: '/src/pages/VerifyEmailPage.jsx', route: '/verify-email', expectedSubstrings: ['Verify email', 'Verify email token', 'Request new verification email'] },
+      { modulePath: '/src/pages/VerifyEmailPage.jsx', route: '/verify-email', expectedSubstrings: ['Verify your email', 'Request new verification email'], forbiddenSubstrings: ['Verify email token', 'Paste verification token'] },
+      { modulePath: '/src/pages/VerifyEmailPage.jsx', route: '/verify-email?email=pending.user%40example.com&sent=1', expectedSubstrings: ['Check your inbox', 'pending.user@example.com', 'Resend verification email', 'Back to sign in'], forbiddenSubstrings: ['Verify email token', 'Paste verification token'] },
+      { modulePath: '/src/pages/VerifyEmailPage.jsx', route: '/verify-email?token=' + 'v'.repeat(24), expectedSubstrings: ['Verifying your email address...'], forbiddenSubstrings: ['Verify email token', 'Paste verification token'] },
       { modulePath: '/src/pages/ProfilePage.jsx', route: '/profile', expectedSubstrings: ['Profile', 'Change password', 'Email unverified'] },
     ];
 
@@ -200,6 +202,9 @@ await runCase('3. Vite SSR renders LoginPage (with Forgot link), ForgotPasswordP
       );
       for (const expected of check.expectedSubstrings) {
         assert.ok(html.includes(expected), `${check.modulePath} SSR missing "${expected}"`);
+      }
+      for (const forbidden of check.forbiddenSubstrings || []) {
+        assert.equal(html.includes(forbidden), false, `${check.modulePath} SSR should not show "${forbidden}" on link route`);
       }
     }
   } finally {

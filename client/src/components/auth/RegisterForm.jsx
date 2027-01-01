@@ -43,10 +43,17 @@ const RegisterForm = () => {
 
     setIsLoading(true);
     try {
-      const result = await register(name, email, password);
+      const normalizedEmail = email.trim().toLowerCase();
+      const result = await register(name, normalizedEmail, password);
       if (result?.data?.verificationRequired) {
-        toast.success('Account created. Please check your email to verify your account.');
-        navigate(`/verify-email?email=${encodeURIComponent(email.trim())}`, { replace: true });
+        toast.success('Account created. Check your inbox for the verification link.');
+        navigate(`/verify-email?email=${encodeURIComponent(normalizedEmail)}&sent=1`, {
+          replace: true,
+          state: {
+            justRegistered: true,
+            registeredEmail: normalizedEmail,
+          },
+        });
       } else {
         toast.success('Account created');
         navigate(getPostAuthRoute(result?.data?.user), { replace: true });

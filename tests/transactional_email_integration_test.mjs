@@ -383,6 +383,17 @@ try {
     });
     assert.equal(verRes.status, 200);
 
+    // Replaying consumed token keeps 400 INVALID_VERIFICATION_TOKEN but clearly notes already verified
+    const verReplay = await origFetchGlobal(`${baseUrl}/auth/verify-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: activeVerifyToken }),
+    });
+    assert.equal(verReplay.status, 400);
+    const verReplayJson = await verReplay.json();
+    assert.equal(verReplayJson.errorCode, 'INVALID_VERIFICATION_TOKEN');
+    assert.match(verReplayJson.message, /already verified/i);
+
     const loginRes = await origFetchGlobal(`${baseUrl}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

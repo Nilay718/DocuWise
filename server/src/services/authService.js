@@ -429,9 +429,10 @@ class AuthService {
 
   async verifyEmail(rawToken) {
     const now = new Date();
+    const tokenHash = hashOpaqueToken(rawToken);
     const tokenRecord = await AuthActionToken.findOneAndUpdate(
       {
-        tokenHash: hashOpaqueToken(rawToken),
+        tokenHash,
         type: 'email_verification',
         usedAt: null,
         expiresAt: { $gt: now },
@@ -441,6 +442,25 @@ class AuthService {
     );
 
     if (!tokenRecord) {
+      const consumedRecord = await AuthActionToken.findOne({
+        tokenHash,
+        type: 'email_verification',
+        usedAt: { $ne: null },
+      })
+        .select('user')
+        .lean();
+      if (consumedRecord) {
+        const verifiedUser = await User.findById(consumedRecord.user)
+          .select('isActive isEmailVerified')
+          .lean();
+        if (verifiedUser && verifiedUser.isActive && verifiedUser.isEmailVerified) {
+          throw new ApiError(
+            400,
+            'This email address is already verified. You can sign in to continue.',
+            'INVALID_VERIFICATION_TOKEN'
+          );
+        }
+      }
       throw new ApiError(400, 'Verification token is invalid or has expired', 'INVALID_VERIFICATION_TOKEN');
     }
 
