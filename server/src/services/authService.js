@@ -6,6 +6,7 @@ import AuthActionToken from '../models/AuthActionToken.js';
 import ApiError from '../utils/ApiError.js';
 import config from '../config/index.js';
 import emailService from './emailService.js';
+import { acquireEmailCooldown, enqueueTransactionalEmail } from '../queues/emailQueue.js';
 import workspaceService from './workspaceService.js';
 
 export const hashOpaqueToken = (rawToken) => (
@@ -161,7 +162,12 @@ class AuthService {
         'email_verification',
         verifyHours * 3600 * 1000
       );
-      await emailService.sendVerificationEmail(user, rawVerifyToken);
+      await enqueueTransactionalEmail({
+        user,
+        type: 'email_verification',
+        rawToken: rawVerifyToken,
+        bypassCooldown: true,
+      });
     } catch {
       // Verification email dispatch failure does not invalidate user registration
     }
@@ -314,6 +320,12 @@ class AuthService {
     const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
     if (!normalizedEmail) return { requested: true };
 
+    // Apply per-email cooldown before minting a new token so repeated requests do not invalidate valid links
+    const cd = await acquireEmailCooldown({ type: 'password_reset', email: normalizedEmail });
+    if (!cd.allowed) {
+      return { requested: true };
+    }
+
     const user = await User.findOne({ email: normalizedEmail });
     if (!user || !user.isActive) {
       // Never disclose account existence
@@ -323,9 +335,14 @@ class AuthService {
     const mins = config.authSecurity?.passwordResetExpiryMinutes || 15;
     const rawToken = await this._createSingleUseActionToken(user._id, 'password_reset', mins * 60 * 1000);
     try {
-      await emailService.sendPasswordResetEmail(user, rawToken);
+      await enqueueTransactionalEmail({
+        user,
+        type: 'password_reset',
+        rawToken,
+        bypassCooldown: true,
+      });
     } catch {
-      // Uniform response prevents disclosing account existence via webhook errors
+      // Uniform response prevents disclosing account existence via delivery errors
     }
     return { requested: true };
   }
@@ -358,6 +375,19 @@ class AuthService {
     await user.save();
 
     await this.revokeUserRefreshTokens(user._id, 'password_reset');
+
+    // Best-effort security notice after password reset (contains zero tokens)
+    try {
+      await enqueueTransactionalEmail({
+        user,
+        type: 'password_reset_confirmation',
+        bypassCooldown: true,
+        timestamp: now,
+      });
+    } catch {
+      // Security notice dispatch failures do not roll back completed password reset
+    }
+
     return { reset: true };
   }
 
@@ -373,6 +403,11 @@ class AuthService {
       return { requested: true };
     }
 
+    const cd = await acquireEmailCooldown({ type: 'email_verification', email: user.email });
+    if (!cd.allowed) {
+      return { requested: true };
+    }
+
     const verifyHours = config.authSecurity?.emailVerificationExpiryHours || 24;
     const rawToken = await this._createSingleUseActionToken(
       user._id,
@@ -380,9 +415,14 @@ class AuthService {
       verifyHours * 3600 * 1000
     );
     try {
-      await emailService.sendVerificationEmail(user, rawToken);
+      await enqueueTransactionalEmail({
+        user,
+        type: 'email_verification',
+        rawToken,
+        bypassCooldown: true,
+      });
     } catch {
-      // Uniform response avoids account enumeration on webhook failures
+      // Uniform response avoids account enumeration on delivery failures
     }
     return { requested: true };
   }

@@ -35,6 +35,19 @@ const userSchema = new mongoose.Schema({
     type: Date,
     default: null
   },
+  emailSuppressed: {
+    type: Boolean,
+    default: false
+  },
+  emailSuppressionReason: {
+    type: String,
+    enum: ['bounce', 'complaint', null],
+    default: null
+  },
+  emailSuppressedAt: {
+    type: Date,
+    default: null
+  },
   tokenVersion: {
     type: Number,
     default: 0

@@ -1,6 +1,7 @@
 import User from '../models/User.js';
 import ApiError from '../utils/ApiError.js';
 import authService, { isEmailVerificationRequired } from '../services/authService.js';
+import { enqueueTransactionalEmail } from '../queues/emailQueue.js';
 import { success } from '../utils/responseHelper.js';
 
 export const getProfile = async (req, res, next) => {
@@ -61,10 +62,22 @@ export const changePassword = async (req, res, next) => {
 
     userWithPwd.passwordHash = newPassword;
     userWithPwd.tokenVersion = (userWithPwd.tokenVersion ?? 0) + 1;
-    userWithPwd.passwordChangedAt = new Date();
+    const changedAt = new Date();
+    userWithPwd.passwordChangedAt = changedAt;
     await userWithPwd.save();
 
     await authService.revokeUserRefreshTokens(userWithPwd._id, 'password_changed');
+
+    try {
+      await enqueueTransactionalEmail({
+        user: userWithPwd,
+        type: 'password_change_confirmation',
+        bypassCooldown: true,
+        timestamp: changedAt,
+      });
+    } catch {
+      // Non-fatal confirmation notification failure
+    }
 
     res.status(200).json(success('Password updated successfully. Please log in again.'));
   } catch (error) {

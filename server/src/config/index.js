@@ -78,6 +78,51 @@ export const isPlaceholderSecret = (value) => {
   );
 };
 
+export const extractEmailAddress = (rawSender = '') => {
+  const trimmed = String(rawSender || '').trim();
+  if (!trimmed) return '';
+  const angleMatch = /^[^<>]*<\s*([^<>\s@]+@[^<>\s@]+\.[^<>\s@]+)\s*>$/.exec(trimmed);
+  if (angleMatch) {
+    return angleMatch[1].trim().toLowerCase();
+  }
+  const plainMatch = /^([^\s@]+@[^\s@]+\.[^\s@]+)$/.exec(trimmed);
+  return plainMatch ? plainMatch[1].trim().toLowerCase() : '';
+};
+
+const isValidHttpUrl = (rawUrl) => {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || isPlaceholderSecret(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return ['http:', 'https:'].includes(parsed.protocol) && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+};
+
+export const normalizeHttpBaseUrl = (rawUrl = '') => {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  const parsed = new URL(trimmed);
+  if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname) {
+    throw new Error(`Invalid HTTP(S) base URL: ${trimmed}`);
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${cleanPath}`;
+};
+
+export const resolveAppBaseUrl = (rawAppBaseUrl, rawCorsOrigin = '', nodeEnv = 'development') => {
+  const explicit = String(rawAppBaseUrl ?? '').trim();
+  if (explicit) {
+    return isValidHttpUrl(explicit) ? normalizeHttpBaseUrl(explicit) : explicit;
+  }
+  const corsMeta = parseCorsOrigins(rawCorsOrigin);
+  if (corsMeta.origins.length > 0) {
+    return corsMeta.origins[0];
+  }
+  return '';
+};
+
 export const validateSecurityConfig = (envVarsObj) => {
   const env = envVarsObj.NODE_ENV || 'development';
   const corsMeta = parseCorsOrigins(envVarsObj.CORS_ORIGIN);
@@ -85,6 +130,16 @@ export const validateSecurityConfig = (envVarsObj) => {
   if (corsMeta.hasWildcard) {
     if (env === 'production') {
       throw new Error('Config validation error: CORS_ORIGIN cannot contain wildcard "*" in production');
+    }
+  }
+
+  const emailProvider = String(envVarsObj.EMAIL_PROVIDER || 'none').trim().toLowerCase();
+  const resendWebhookEnabled = Boolean(envVarsObj.RESEND_WEBHOOK_ENABLED);
+
+  if (resendWebhookEnabled) {
+    const webhookSecret = String(envVarsObj.RESEND_WEBHOOK_SECRET || '').trim();
+    if (!webhookSecret || isPlaceholderSecret(webhookSecret)) {
+      throw new Error('Config validation error: RESEND_WEBHOOK_SECRET must be set when RESEND_WEBHOOK_ENABLED=true');
     }
   }
 
@@ -116,21 +171,43 @@ export const validateSecurityConfig = (envVarsObj) => {
     if (String(envVarsObj.JWT_SECRET).trim() === String(envVarsObj.JWT_REFRESH_SECRET).trim()) {
       throw new Error('Config validation error: JWT_SECRET and JWT_REFRESH_SECRET must be distinct in production');
     }
-    if ((envVarsObj.EMAIL_PROVIDER || 'none').trim().toLowerCase() === 'webhook') {
-      const webhookUrl = String(envVarsObj.EMAIL_WEBHOOK_URL || '').trim();
-      let validWebhook = false;
-      try {
-        const parsedWebhook = new URL(webhookUrl);
-        validWebhook = ['http:', 'https:'].includes(parsedWebhook.protocol);
-      } catch {
-        validWebhook = false;
-      }
-      if (!validWebhook) {
+    if (emailProvider === 'webhook') {
+      if (!isValidHttpUrl(envVarsObj.EMAIL_WEBHOOK_URL)) {
         throw new Error('Config validation error: EMAIL_WEBHOOK_URL must be a valid HTTP(S) URL when EMAIL_PROVIDER=webhook in production');
       }
     }
-    if (envVarsObj.REQUIRE_EMAIL_VERIFICATION === true && (envVarsObj.EMAIL_PROVIDER || 'none').trim().toLowerCase() === 'none') {
-      throw new Error('Config validation error: REQUIRE_EMAIL_VERIFICATION=true requires a functional EMAIL_PROVIDER (webhook) in production');
+    if (emailProvider === 'resend') {
+      const resendApiKey = String(envVarsObj.RESEND_API_KEY || '').trim();
+      if (!resendApiKey || isPlaceholderSecret(resendApiKey)) {
+        throw new Error('Config validation error: RESEND_API_KEY must be set and non-placeholder when EMAIL_PROVIDER=resend in production');
+      }
+      const senderAddr = extractEmailAddress(envVarsObj.EMAIL_FROM);
+      if (!senderAddr || senderAddr.endsWith('.local') || senderAddr.endsWith('.invalid')) {
+        throw new Error('Config validation error: EMAIL_FROM must be a valid non-.local sender email address when EMAIL_PROVIDER=resend in production');
+      }
+      if (!isValidHttpUrl(resolveAppBaseUrl(envVarsObj.APP_BASE_URL, envVarsObj.CORS_ORIGIN, env))) {
+        throw new Error('Config validation error: APP_BASE_URL must be a valid HTTP(S) URL when EMAIL_PROVIDER=resend in production');
+      }
+      const queueDriver = String(envVarsObj.QUEUE_DRIVER || 'bullmq').trim().toLowerCase();
+      if (queueDriver === 'bullmq') {
+        const encKey = String(envVarsObj.EMAIL_PAYLOAD_ENCRYPTION_KEY || '').trim();
+        if (!encKey || encKey.length < 32 || isPlaceholderSecret(encKey)) {
+          throw new Error('Config validation error: EMAIL_PAYLOAD_ENCRYPTION_KEY must be at least 32 characters and non-placeholder when EMAIL_PROVIDER=resend with QUEUE_DRIVER=bullmq in production');
+        }
+        if (
+          encKey === String(envVarsObj.JWT_SECRET).trim() ||
+          encKey === String(envVarsObj.JWT_REFRESH_SECRET).trim() ||
+          encKey === String(envVarsObj.AI_SERVICE_API_KEY).trim()
+        ) {
+          throw new Error('Config validation error: EMAIL_PAYLOAD_ENCRYPTION_KEY must be distinct from JWT_SECRET, JWT_REFRESH_SECRET, and AI_SERVICE_API_KEY');
+        }
+      }
+    }
+    if (envVarsObj.APP_BASE_URL && !isValidHttpUrl(envVarsObj.APP_BASE_URL)) {
+      throw new Error('Config validation error: APP_BASE_URL must be a valid HTTP(S) URL in production');
+    }
+    if (envVarsObj.REQUIRE_EMAIL_VERIFICATION === true && emailProvider === 'none') {
+      throw new Error('Config validation error: REQUIRE_EMAIL_VERIFICATION=true requires a functional EMAIL_PROVIDER (resend or webhook) in production');
     }
   }
 
@@ -350,14 +427,25 @@ const envVarsSchema = Joi.object({
   UPLOAD_DIR: Joi.string().default('./uploads'),
   CORS_ORIGIN: Joi.string().allow('').default('http://localhost:5173'),
   TRUST_PROXY: Joi.alternatives().try(Joi.boolean(), Joi.number().integer().min(0), Joi.string().trim().max(100)).default(false),
-  EMAIL_PROVIDER: Joi.string().valid('none', 'webhook').default('none'),
+  EMAIL_PROVIDER: Joi.string().valid('none', 'webhook', 'resend').default('none'),
   EMAIL_FROM: Joi.string().allow('').default(''),
+  EMAIL_REPLY_TO: Joi.string().allow('').default(''),
   EMAIL_WEBHOOK_URL: Joi.string().allow('').default(''),
   EMAIL_WEBHOOK_TOKEN: Joi.string().allow('').default(''),
+  RESEND_API_KEY: Joi.string().allow('').default(''),
+  RESEND_WEBHOOK_ENABLED: Joi.boolean().default(false),
+  RESEND_WEBHOOK_SECRET: Joi.string().allow('').default(''),
+  EMAIL_PAYLOAD_ENCRYPTION_KEY: Joi.string().allow('').default(''),
+  EMAIL_QUEUE_NAME: Joi.string().trim().min(1).max(128).pattern(/^[A-Za-z0-9._-]+$/).default('docuwise-transactional-email'),
+  EMAIL_WORKER_CONCURRENCY: Joi.number().integer().min(1).max(20).default(2),
+  EMAIL_JOB_ATTEMPTS: Joi.number().integer().min(1).max(10).default(5),
+  EMAIL_BACKOFF_MS: Joi.number().integer().min(500).max(300000).default(5000),
+  EMAIL_COOLDOWN_SECONDS: Joi.number().integer().min(0).max(3600).default(60),
+  EMAIL_REQUEST_TIMEOUT_MS: Joi.number().integer().min(1000).max(60000).default(10000),
   PASSWORD_RESET_EXPIRY_MINUTES: Joi.number().integer().min(5).max(120).default(15),
   EMAIL_VERIFICATION_EXPIRY_HOURS: Joi.number().integer().min(1).max(168).default(24),
   REQUIRE_EMAIL_VERIFICATION: Joi.boolean().default(false),
-  APP_BASE_URL: Joi.string().allow('').default('http://localhost:5173'),
+  APP_BASE_URL: Joi.string().trim().allow('').default(''),
   RATE_LIMIT_WINDOW_MS: Joi.number().integer().min(1000).default(900000),
   RATE_LIMIT_MAX: Joi.number().integer().min(1).default(1000),
   AUTH_RATE_LIMIT_WINDOW_MS: Joi.number().integer().min(1000).default(900000),
@@ -452,9 +540,20 @@ export const buildServerConfig = (rawEnv = process.env) => {
     email: {
       provider: envVars.EMAIL_PROVIDER,
       from: envVars.EMAIL_FROM,
+      replyTo: envVars.EMAIL_REPLY_TO,
       webhookUrl: envVars.EMAIL_WEBHOOK_URL,
       webhookToken: envVars.EMAIL_WEBHOOK_TOKEN,
-      appBaseUrl: envVars.APP_BASE_URL,
+      resendApiKey: envVars.RESEND_API_KEY,
+      resendWebhookEnabled: Boolean(envVars.RESEND_WEBHOOK_ENABLED),
+      resendWebhookSecret: envVars.RESEND_WEBHOOK_SECRET,
+      payloadEncryptionKey: envVars.EMAIL_PAYLOAD_ENCRYPTION_KEY,
+      queueName: envVars.EMAIL_QUEUE_NAME,
+      workerConcurrency: envVars.EMAIL_WORKER_CONCURRENCY,
+      jobAttempts: envVars.EMAIL_JOB_ATTEMPTS,
+      backoffMs: envVars.EMAIL_BACKOFF_MS,
+      cooldownSeconds: envVars.EMAIL_COOLDOWN_SECONDS,
+      requestTimeoutMs: envVars.EMAIL_REQUEST_TIMEOUT_MS,
+      appBaseUrl: resolveAppBaseUrl(envVars.APP_BASE_URL, envVars.CORS_ORIGIN, envVars.NODE_ENV) || (envVars.NODE_ENV === 'production' ? '' : envVars.CORS_ORIGIN),
     },
     authSecurity: {
       passwordResetExpiryMinutes: envVars.PASSWORD_RESET_EXPIRY_MINUTES,

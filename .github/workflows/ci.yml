@@ -111,6 +111,7 @@ jobs:
             tests/batch4_studio_test.mjs
             tests/batch5_ai_polish_test.mjs
             tests/stabilization_fixes_test.mjs
+            tests/transactional_email_integration_test.mjs
             tests/core_ui_flows_test.mjs
             tests/chat_page_ui_test.mjs
             tests/search_page_ui_test.mjs

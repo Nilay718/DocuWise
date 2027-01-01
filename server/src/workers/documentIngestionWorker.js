@@ -10,6 +10,8 @@ import {
   isDocumentDeleted,
   isOwnerBlockedRemote,
 } from '../queues/documentIngestionQueue.js';
+import { closeEmailQueue } from '../queues/emailQueue.js';
+import { startEmailWorker } from './emailWorker.js';
 import {
   executeDocumentIngestion,
   IngestionProcessingError,
@@ -64,6 +66,7 @@ export const createIngestionJobProcessor = (deps = {}) => {
         notificationService: notifService,
         isOwnerBlocked: (id) => checkOwnerBlocked(id),
         isDocumentDeleted: (id) => checkDocumentDeleted(id),
+        skipPostCancelAiCleanup: true,
         shouldFinalizeFailure: (classifiedErr) => !classifiedErr.retryable || currentAttempt >= maxAttempts,
       });
 
@@ -109,6 +112,7 @@ export const startDocumentIngestionWorker = async (options = {}) => {
   const startupTimeoutMs = Number.isFinite(options.startupTimeoutMs) ? options.startupTimeoutMs : 10000;
   let ownsMongoConnection = false;
   let worker = null;
+  let emailWorker = null;
   let workerConnection = null;
   let shutdownPromise = null;
   let sigintHandler = null;
@@ -133,6 +137,13 @@ export const startDocumentIngestionWorker = async (options = {}) => {
         logger.info(`${signal} received. Shutting down document ingestion worker gracefully...`);
       }
       try {
+        if (emailWorker && typeof emailWorker.close === 'function') {
+          await emailWorker.close();
+        }
+      } catch (err) {
+        logger.error(`Error closing email BullMQ worker: ${err?.message || 'Unknown error'}`);
+      }
+      try {
         if (worker && typeof worker.close === 'function') {
           await worker.close();
         }
@@ -143,6 +154,11 @@ export const startDocumentIngestionWorker = async (options = {}) => {
         await closeIngestionQueue();
       } catch (err) {
         logger.error(`Error closing ingestion queue: ${err?.message || 'Unknown error'}`);
+      }
+      try {
+        await closeEmailQueue();
+      } catch (err) {
+        logger.error(`Error closing email queue: ${err?.message || 'Unknown error'}`);
       }
       try {
         await closeRedisConnections();
@@ -219,6 +235,10 @@ export const startDocumentIngestionWorker = async (options = {}) => {
       }
     }
 
+    if (options.enableEmailWorker === true) {
+      emailWorker = await startEmailWorker(options.emailWorkerOptions || {});
+    }
+
     if (options.installSignalHandlers !== false) {
       sigintHandler = () => {
         shutdown({ signal: 'SIGINT' }).finally(() => {
@@ -239,7 +259,7 @@ export const startDocumentIngestionWorker = async (options = {}) => {
       `(concurrency=${options.concurrency ?? config.ingestion.workerConcurrency})`
     );
 
-    return { worker, shutdown };
+    return { worker, emailWorker, shutdown };
   } catch (err) {
     logger.error(`Failed to start document ingestion worker: ${err?.message || 'Unknown error'}`);
     await shutdown();
@@ -253,7 +273,7 @@ const isDirectExecution = () => {
 };
 
 if (isDirectExecution()) {
-  startDocumentIngestionWorker({ exitOnSignal: true }).catch(() => {
+  startDocumentIngestionWorker({ exitOnSignal: true, enableEmailWorker: true }).catch(() => {
     process.exit(1);
   });
 }

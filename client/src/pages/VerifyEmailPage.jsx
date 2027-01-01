@@ -12,10 +12,11 @@ import Button from '../components/common/Button';
 const VerifyEmailPage = () => {
   const [searchParams] = useSearchParams();
   const tokenParam = (searchParams.get('token') || '').trim();
+  const emailParam = (searchParams.get('email') || '').trim();
   const { user, setUser } = useAuth();
 
   const [manualToken, setManualToken] = useState(tokenParam);
-  const [resendEmail, setResendEmail] = useState(user?.email || '');
+  const [resendEmail, setResendEmail] = useState(user?.email || emailParam || '');
   const [status, setStatus] = useState(tokenParam ? 'verifying' : 'idle'); // idle | verifying | verified | error
   const [errorMsg, setErrorMsg] = useState('');
   const [resending, setResending] = useState(false);

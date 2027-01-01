@@ -11,6 +11,7 @@ const LoginForm = () => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [needsVerification, setNeedsVerification] = useState(false);
   const { login } = useAuth();
   const navigate = useNavigate();
 
@@ -22,11 +23,16 @@ const LoginForm = () => {
     }
 
     setIsLoading(true);
+    setNeedsVerification(false);
     try {
       const result = await login(email, password);
       toast.success('Signed in');
       navigate(getPostAuthRoute(result?.data?.user), { replace: true });
     } catch (error) {
+      const code = error.response?.data?.errorCode;
+      if (code === 'EMAIL_NOT_VERIFIED') {
+        setNeedsVerification(true);
+      }
       toast.error(error.response?.data?.message || 'Failed to login');
     } finally {
       setIsLoading(false);
@@ -72,6 +78,21 @@ const LoginForm = () => {
       <Button type="submit" className="w-full" size="lg" isLoading={isLoading}>
         Sign in
       </Button>
+
+      {needsVerification && (
+        <div
+          role="status"
+          className="rounded-lg border border-[#B45309]/25 bg-[#FEF3C7]/70 dark:border-[#F59E0B]/30 dark:bg-[#2A2112]/70 px-3.5 py-2.5 text-xs text-[#78350F] dark:text-[#FDE68A]"
+        >
+          Email verification is required before signing in.{' '}
+          <Link
+            to={email.trim() ? `/verify-email?email=${encodeURIComponent(email.trim())}` : '/verify-email'}
+            className="font-medium underline text-[#1E40AF] dark:text-[#7FA4F0]"
+          >
+            Verify or resend verification link
+          </Link>
+        </div>
+      )}
 
       <p className="text-center text-sm text-[#5E554A] dark:text-[#A5B1C2] pt-1">
         Need an account?{' '}

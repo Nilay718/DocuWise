@@ -278,8 +278,10 @@ export const executeDocumentIngestion = async (payload, options = {}) => {
 
     if (await shouldAbort()) {
       logger.info(`Ignored ingestion result for deleting/deleted owner ${ownerIdStr} (doc ${docIdStr})`);
-      await aiClient.deleteDocument(docIdStr).catch(() => {});
-      return { status: 'skipped', reason: 'cancelled_after_ai', documentId: docIdStr };
+      if (options.skipPostCancelAiCleanup !== true) {
+        await aiClient.deleteDocument(docIdStr).catch(() => {});
+      }
+      return { status: 'skipped', reason: 'cancelled_after_ai', documentId: docIdStr, aiCleanupDone: options.skipPostCancelAiCleanup !== true };
     }
 
     if (result?.success) {

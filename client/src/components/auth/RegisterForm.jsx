@@ -46,7 +46,7 @@ const RegisterForm = () => {
       const result = await register(name, email, password);
       if (result?.data?.verificationRequired) {
         toast.success('Account created. Please check your email to verify your account.');
-        navigate('/verify-email', { replace: true });
+        navigate(`/verify-email?email=${encodeURIComponent(email.trim())}`, { replace: true });
       } else {
         toast.success('Account created');
         navigate(getPostAuthRoute(result?.data?.user), { replace: true });

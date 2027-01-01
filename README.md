@@ -183,6 +183,7 @@ cd client && npm run dev
   - `QUEUE_DRIVER=bullmq`, `RATE_LIMIT_STORE=redis`, valid `REDIS_URL`, `QDRANT_MODE=server`, and non-empty `QDRANT_API_KEY`.
   - `RATE_LIMIT_MAX` defaults to `1000` (15m general API window), while stricter limits guard auth (`AUTH_RATE_LIMIT_MAX=20`, fail-closed on Redis outage) and AI/upload endpoints (`AI_RATE_LIMIT_MAX=30`, fail-closed).
 - **Document Storage (`STORAGE_DRIVER=local | s3`):** Defaults to `local` (`UPLOAD_DIR`). Supports AWS S3, Cloudflare R2, and MinIO (`S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE`, `S3_KEY_PREFIX`, `S3_TIMEOUT_MS` / `S3_TIMEOUT`).
+- **Email & Auth Security:** Supports `EMAIL_PROVIDER=resend | webhook | none` (`RESEND_WEBHOOK_ENABLED=false` by default). Production with `EMAIL_PROVIDER=resend` requires non-placeholder `RESEND_API_KEY`, valid non-`.local` `EMAIL_FROM` (e.g., `onboarding@resend.dev` for sandbox tests or your verified custom domain), and a distinct 32+ char `EMAIL_PAYLOAD_ENCRYPTION_KEY` when `QUEUE_DRIVER=bullmq`. Temporary links inside BullMQ jobs are AES-256-GCM encrypted (`removeOnComplete: true`) and never logged cleanly.
 - **Admin CLI & Migrations** (with `server/.env` or inside the `api` container):
   ```bash
   npm --prefix server run seed-admin
@@ -197,10 +198,10 @@ cd client && npm run dev
 
 ## Testing & CI Coverage
 
-The repository contains **45 Node `.mjs` test files** in `tests/` and **21 Python `test_*.py` files** in `ai-service/`. GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs:
+The repository contains **46 Node `.mjs` test files** in `tests/` and **21 Python `test_*.py` files** in `ai-service/`. GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs:
 
 - **`client-check`**: ESLint (`npm --prefix client run lint`) + production Vite build (`npm --prefix client run build`).
-- **`node-tests`**: **33** isolated Node.js, `MongoMemoryServer`, and Vite SSR test suites covering Batches 0–5, stabilization fixes, auth/RBAC, rate-limit logic, deletion cascades, BullMQ queues/workers, S3/reindexing logic, and UI rendering.
+- **`node-tests`**: **34** isolated Node.js, `MongoMemoryServer`, and Vite SSR test suites covering Batches 0–5, stabilization fixes, transactional email delivery/webhooks, auth/RBAC, rate-limit logic, deletion cascades, BullMQ queues/workers, S3/reindexing logic, and UI rendering.
 - **`redis-tests`**: **1** live Redis 7 distributed rate-limit integration suite (`tests/p1_batch3_live_redis_rate_limit_test.mjs`).
 - **`python-tests`**: **20** Python AI suites (`19` on default `hin+eng` + multilingual FastEmbed config + `1` BGE-small backward-compatibility run of `ai-service/test_search_regression.py`).
 - **`docker-build`**: `docker compose --env-file .env.docker.example config -q` + image builds for `api`, `worker`, and `ai-service`.
@@ -234,8 +235,8 @@ cd ai-service && python test_stabilization_fixes.py
 
 ## Known Limitations
 
-- **External Cloud Integrations Unverified in Remote Staging:** Live AWS S3, Cloudflare R2, and live external email webhooks have been tested with MinIO/mocks rather than remote production cloud accounts.
-- **Direct SMTP Email Not Bundled:** Email verification and password reset support `EMAIL_PROVIDER=webhook` or `none`; direct SMTP requires adding a mail transport library.
+- **External Cloud Integrations Unverified in Remote Staging:** Live AWS S3, Cloudflare R2, and live inbox email delivery via Resend require external cloud/domain credentials and verified DNS (`SPF`/`DKIM`/`DMARC`); CI verifies these paths with mocks/MinIO tests. Keep `EMAIL_PROVIDER=none` (`REQUIRE_EMAIL_VERIFICATION=false`) for local dev without a domain, or use `onboarding@resend.dev` strictly for single-account Resend sandbox tests.
+- **Direct SMTP Email Not Bundled:** Transactional email supports `EMAIL_PROVIDER=resend | webhook | none`; raw SMTP (`nodemailer`) is intentionally excluded for container portability and webhook/bounce tracking.
 - **Single-Worker Embedded Qdrant (`QDRANT_MODE=local`):** Local disk mode locks `./qdrant_data` and requires single-worker Uvicorn; production deployments must use `QDRANT_MODE=server`.
 - **Optional Neural CrossEncoder:** `sentence-transformers` is optional in `ai-service/requirements.txt` to keep Docker images lean; when omitted, `RerankerService` uses deterministic evidence-aware reranking over RRF results.
 - **Future Scope (Beyond Batches 0–5):** Shared Team Workspaces / member invitations (`owner`/`editor`/`viewer` collaboration UI), usage billing/quotas, and SSE token streaming for chat responses remain planned post-V1 work.

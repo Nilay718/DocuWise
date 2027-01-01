@@ -5,6 +5,7 @@ import { connectDB } from './config/database.js';
 import config from './config/index.js';
 import { closeRedisConnections } from './config/redis.js';
 import { closeIngestionQueue } from './queues/documentIngestionQueue.js';
+import { closeEmailQueue } from './queues/emailQueue.js';
 import logger from './utils/logger.js';
 
 const startServer = async () => {
@@ -32,6 +33,11 @@ const startServer = async () => {
           await closeIngestionQueue();
         } catch (err) {
           logger.error(`Error closing ingestion queue: ${err?.message || 'Unknown error'}`);
+        }
+        try {
+          await closeEmailQueue();
+        } catch (err) {
+          logger.error(`Error closing email queue: ${err?.message || 'Unknown error'}`);
         }
         try {
           await closeRedisConnections();

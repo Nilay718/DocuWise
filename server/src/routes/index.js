@@ -1,5 +1,6 @@
 import express from 'express';
 import authRoutes from './authRoutes.js';
+import webhookRoutes from './webhookRoutes.js';
 import userRoutes from './userRoutes.js';
 import documentRoutes from './documentRoutes.js';
 import searchRoutes from './searchRoutes.js';
@@ -17,6 +18,7 @@ import { authorize } from '../middleware/roleMiddleware.js';
 const router = express.Router();
 
 router.use('/auth', authRoutes);
+router.use('/webhooks', webhookRoutes);
 router.use('/users', authMiddleware, userRoutes);
 router.use('/workspaces', authMiddleware, workspaceRoutes);
 router.use('/collections', authMiddleware, collectionRoutes);
