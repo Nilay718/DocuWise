@@ -4,6 +4,10 @@ class FileType(str, Enum):
     pdf = "pdf"
     docx = "docx"
     txt = "txt"
+    md = "md"
+    csv = "csv"
+    xlsx = "xlsx"
+    pptx = "pptx"
     jpg = "jpg"
     jpeg = "jpeg"
     png = "png"
@@ -14,11 +18,14 @@ class SearchType(str, Enum):
     hybrid = "hybrid"
 
 class ProcessingStatus(str, Enum):
+    queued = "queued"
     pending = "pending"
     extracting = "extracting"
+    processing = "processing"
     ocr = "ocr"
     chunking = "chunking"
     embedding = "embedding"
+    indexing = "indexing"
     completed = "completed"
     failed = "failed"
 

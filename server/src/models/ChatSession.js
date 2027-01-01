@@ -6,10 +6,19 @@ const chatSessionSchema = new mongoose.Schema({
     ref: 'User',
     required: true
   },
+  workspace: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Workspace',
+    default: null
+  },
   document: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Document'
   },
+  scopedDocuments: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Document'
+  }],
   title: { type: String, default: 'New Chat' },
   messageCount: { type: Number, default: 0 },
   lastMessageAt: { type: Date, default: null },
@@ -18,6 +27,7 @@ const chatSessionSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 chatSessionSchema.index({ user: 1, updatedAt: -1 });
+chatSessionSchema.index({ user: 1, workspace: 1, updatedAt: -1 });
 chatSessionSchema.index({ user: 1, isActive: 1, updatedAt: -1 });
 
 const ChatSession = mongoose.model('ChatSession', chatSessionSchema);

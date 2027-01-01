@@ -359,7 +359,7 @@ const envVarsSchema = Joi.object({
   REQUIRE_EMAIL_VERIFICATION: Joi.boolean().default(false),
   APP_BASE_URL: Joi.string().allow('').default('http://localhost:5173'),
   RATE_LIMIT_WINDOW_MS: Joi.number().integer().min(1000).default(900000),
-  RATE_LIMIT_MAX: Joi.number().integer().min(1).default(100),
+  RATE_LIMIT_MAX: Joi.number().integer().min(1).default(1000),
   AUTH_RATE_LIMIT_WINDOW_MS: Joi.number().integer().min(1000).default(900000),
   AUTH_RATE_LIMIT_MAX: Joi.number().integer().min(1).default(20),
   AI_RATE_LIMIT_WINDOW_MS: Joi.number().integer().min(1000).default(900000),

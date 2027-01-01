@@ -30,6 +30,10 @@ import { formatFileSize } from '../utils/formatters';
 const FILE_TYPE_ICONS = {
   pdf: FileText,
   docx: FileType,
+  xlsx: FileText,
+  pptx: FileText,
+  md: FileText,
+  csv: FileText,
   txt: File,
   jpg: Image,
   jpeg: Image,

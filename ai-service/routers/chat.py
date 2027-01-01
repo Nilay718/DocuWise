@@ -6,6 +6,7 @@ from models.schemas import (
 )
 from services.rag_service import RAGService
 from services.summarization_service import SummarizationService
+from config import get_settings
 from utils.logger import get_logger
 from utils.internal_auth import verify_internal_api_key
 
@@ -40,13 +41,19 @@ async def chat(request: ChatRequest):
                 pending_clarification=request.pending_clarification,
                 document_catalog=catalog_payload,
                 time_context=time_ctx_payload,
+                workspace_id=request.workspace_id,
+                workspace_strict=request.workspace_strict,
             )
 
         if result.get('error_code') or result.get('error'):
             status_code = int(result.get('error_status') or 503)
             safe_error = result.get('error') or "Unable to process your question right now. Please try again."
+            headers = {}
+            if result.get('retry_after'):
+                headers["Retry-After"] = str(int(result['retry_after']))
             return JSONResponse(
                 status_code=status_code,
+                headers=headers or None,
                 content=ChatResponse(
                     success=False,
                     answer="",
@@ -69,6 +76,7 @@ async def chat(request: ChatRequest):
             needs_clarification=result.get('needs_clarification', False),
             clarification_candidates=result.get('clarification_candidates', []),
             pending_clarification=result.get('pending_clarification'),
+            token_count=result.get('token_count'),
             response_time_ms=result.get('response_time_ms', 0)
         )
     except Exception as e:
@@ -89,6 +97,17 @@ async def chat(request: ChatRequest):
 @router.post("/summarize", response_model=SummarizeResponse)
 async def summarize(request: SummarizeRequest):
     """Summarize a document."""
+    settings = get_settings()
+    provider_name = (getattr(settings, "AI_PROVIDER", None) or "gemini").strip().lower()
+    if provider_name == "gemini":
+        model_name = getattr(settings, "GEMINI_MODEL", None)
+    elif provider_name == "groq":
+        model_name = getattr(settings, "GROQ_MODEL", None)
+    elif provider_name == "ollama":
+        model_name = getattr(settings, "OLLAMA_MODEL", None)
+    else:
+        model_name = None
+
     try:
         summary_result = await summarization_service.summarize(
             text=request.text,
@@ -97,6 +116,25 @@ async def summarize(request: SummarizeRequest):
             ocr_confidence=request.ocr_confidence,
             ocr_quality_warning=request.ocr_quality_warning
         )
+        if summary_result.get('success') is False:
+            status_code = int(summary_result.get('error_status') or 503)
+            headers = {}
+            if summary_result.get('retry_after'):
+                headers["Retry-After"] = str(int(summary_result['retry_after']))
+            return JSONResponse(
+                status_code=status_code,
+                headers=headers or None,
+                content=SummarizeResponse(
+                    success=False,
+                    summary='',
+                    key_points=[],
+                    model=model_name,
+                    provider=provider_name,
+                    error=summary_result.get('safe_error') or "Unable to summarize document right now. Please try again.",
+                    error_code=summary_result.get('error_code') or "AI_SUMMARIZATION_FAILED",
+                    retryable=bool(summary_result.get('retryable', True)),
+                ).model_dump(),
+            )
         
         key_points = await summarization_service.extract_key_points(
             text=request.text,
@@ -107,7 +145,10 @@ async def summarize(request: SummarizeRequest):
         return SummarizeResponse(
             success=True,
             summary=summary_result.get('summary', ''),
-            key_points=key_points
+            key_points=key_points,
+            model=model_name,
+            provider=provider_name,
+            token_count=summary_result.get('token_count'),
         )
     except Exception as e:
         logger.error(f"Summarize failed: {e}", exc_info=True)
@@ -117,6 +158,8 @@ async def summarize(request: SummarizeRequest):
                 success=False,
                 summary='',
                 key_points=[],
+                model=model_name,
+                provider=provider_name,
                 error="Unable to summarize document right now. Please try again."
             ).model_dump(),
         )

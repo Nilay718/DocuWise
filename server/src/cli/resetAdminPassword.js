@@ -4,9 +4,10 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 import User from '../models/User.js';
+import RefreshToken from '../models/RefreshToken.js';
 
 const DEFAULT_ADMIN_EMAIL = 'admin@docuwise.com';
-const MIN_PASSWORD_LENGTH = 6;
+const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_LENGTH = 128;
 
 export const printResetAdminHelp = () => {
@@ -210,9 +211,11 @@ export const resetAdminPassword = async (argv = []) => {
     }
 
     adminUser.passwordHash = newPassword;
+    adminUser.tokenVersion = (adminUser.tokenVersion ?? 0) + 1;
     await adminUser.save();
+    await RefreshToken.deleteMany({ user: adminUser._id });
 
-    console.log(`Password updated successfully for ${adminUser.email}.`);
+    console.log(`Password updated successfully for ${adminUser.email}. All existing sessions revoked.`);
   } catch (error) {
     console.error(`Error resetting admin password: ${error.message}`);
     process.exitCode = 1;

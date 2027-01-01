@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 import User from '../models/User.js';
+import workspaceService from '../services/workspaceService.js';
 
 export const printSeedAdminHelp = () => {
   console.log('Usage: npm run seed-admin');
@@ -39,7 +40,7 @@ export const seedAdmin = async (argv = []) => {
       return { seeded: false, reason: 'exists' };
     }
 
-    await User.create({
+    const createdAdmin = await User.create({
       name: 'Admin User',
       email: adminEmail,
       passwordHash: adminPassword,
@@ -48,6 +49,7 @@ export const seedAdmin = async (argv = []) => {
       isEmailVerified: true,
       emailVerifiedAt: new Date(),
     });
+    await workspaceService.ensurePersonalWorkspace(createdAdmin._id);
     console.log('Admin user created successfully');
     return { seeded: true };
   } catch (error) {

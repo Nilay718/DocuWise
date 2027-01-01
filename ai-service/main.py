@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from config import get_settings, parse_cors_origins, validate_startup_security
 from utils.logger import setup_logger
-from routers import health, processing, search, chat
+from routers import health, processing, search, chat, studio
 from services.embedding_service import EmbeddingService
 from services.vector_store import VectorStore
 from services.ocr_service import OCRService
@@ -25,6 +25,7 @@ app.include_router(health.router)
 app.include_router(processing.router)
 app.include_router(search.router)
 app.include_router(chat.router)
+app.include_router(studio.router)
 
 @app.on_event("startup")
 async def startup_event():

@@ -10,7 +10,7 @@ const LandingPage = () => {
   const capabilities = [
     {
       title: 'Multi-format & OCR extraction',
-      description: 'Ingests PDF, DOCX, TXT, and scanned JPG or PNG pages with English and Hindi OCR confidence warnings.',
+      description: 'Ingests PDF, DOCX, XLSX, PPTX, MD, CSV, TXT, and scanned JPG or PNG pages with English and Hindi OCR confidence warnings.',
       icon: FileText,
     },
     {
@@ -61,7 +61,7 @@ const LandingPage = () => {
             <div className="lg:col-span-6 space-y-6">
               <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#EFE9DF] border border-[#1F1B16]/10 dark:bg-[#1C2533] dark:border-[#E6EBF2]/12 text-xs font-mono text-[#5E554A] dark:text-[#A5B1C2]">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#1E40AF] dark:bg-[#7FA4F0]" />
-                PDF · DOCX · TXT · Hindi & English OCR
+                PDF · DOCX · XLSX · PPTX · MD · CSV · TXT · Hindi & English OCR
               </div>
 
               <h1 className="font-serif text-[40px] sm:text-[52px] lg:text-[58px] font-normal leading-[1.06] tracking-[-0.025em] text-[#1F1B16] dark:text-[#E8EDF4]">

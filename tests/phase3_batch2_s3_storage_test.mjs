@@ -335,13 +335,20 @@ try {
       assert.match(dlRes.headers.get('content-disposition'), /^attachment;/);
       assert.deepEqual(Buffer.from(await dlRes.arrayBuffer()), validPdfBytes);
 
-      // Roll back orphan S3 object if Document.create fails after S3 upload
+      // Roll back orphan S3 object if Document.create fails after S3 upload (use distinct bytes so duplicate pre-check passes)
       const origCreate = documentService.createDocument;
       documentService.createDocument = async () => {
         throw new Error('Simulated DB insert failure');
       };
       const putsBeforeRollbackTest = mockS3.stats.puts;
       const deletesBeforeRollbackTest = mockS3.stats.deletes;
+      const rollbackBody = buildMultipartRequest({
+        boundary,
+        fieldName: 'document',
+        filename: 'cloud_rollback.pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.concat([validPdfBytes, Buffer.from('\n%rollback-unique\n')]),
+      });
       try {
         const failRes = await fetch(`${baseUrl}/api/documents`, {
           method: 'POST',
@@ -349,7 +356,7 @@ try {
             Authorization: `Bearer ${token}`,
             'Content-Type': `multipart/form-data; boundary=${boundary}`,
           },
-          body,
+          body: rollbackBody,
         });
         assert.equal(failRes.status, 500);
         assert.equal(mockS3.stats.puts, putsBeforeRollbackTest + 1);

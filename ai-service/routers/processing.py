@@ -7,6 +7,7 @@ from models.schemas import (
     SwitchAliasRequest,
     CleanupUserRequest,
     CleanupUserResponse,
+    BackfillWorkspaceRequest,
 )
 from services.text_extractor import TextExtractor
 from services.ocr_service import OCRService
@@ -60,8 +61,21 @@ class _OwnerIngestionCoordinator:
         self._blocked_owners: set[str] = set()
         self._heartbeats: dict[str, tuple[threading.Event, threading.Thread]] = {}
         self._lost_lock_jobs: set[str] = set()
+        self._active_stages: dict[str, str] = {}
         self._redis_url_override = redis_url
         self._lock_ttl_ms_override = lock_ttl_ms
+
+    def set_stage(self, document_id: str, stage: str) -> None:
+        with self._lock:
+            self._active_stages[str(document_id)] = str(stage)
+
+    def get_stage(self, document_id: str) -> str | None:
+        with self._lock:
+            return self._active_stages.get(str(document_id))
+
+    def clear_stage(self, document_id: str) -> None:
+        with self._lock:
+            self._active_stages.pop(str(document_id), None)
 
     def _get_redis_client(self) -> RedisLockClient | None:
         if self._redis_url_override is not None:
@@ -269,6 +283,8 @@ class _OwnerIngestionCoordinator:
             self._idle_cond.notify_all()
 
         if released_doc is not None:
+            with self._lock:
+                self._active_stages.pop(released_doc, None)
             redis_client = self._get_redis_client()
             if redis_client is not None:
                 try:
@@ -286,6 +302,7 @@ class _OwnerIngestionCoordinator:
         target_collection: str | None = None,
         skip_bm25_update: bool = False,
         job_id: str | None = None,
+        workspace_id: str | None = None,
     ) -> tuple[bool, str]:
         """Atomically verify lock ownership and owner/doc tombstones before writing Qdrant & BM25."""
         with self._commit_lock:
@@ -317,9 +334,15 @@ class _OwnerIngestionCoordinator:
                     chunks=chunks,
                     embeddings=embeddings,
                     replace_existing=True,
+                    workspace_id=workspace_id,
                 )
                 if not skip_bm25_update and not target_collection:
-                    bm25_service.index_document(document_id, chunks, owner_id=owner_id)
+                    bm25_service.index_document(
+                        document_id,
+                        chunks,
+                        owner_id=owner_id,
+                        workspace_id=workspace_id,
+                    )
             else:
                 active_store.delete_document(document_id)
                 if not skip_bm25_update and not target_collection:
@@ -507,11 +530,23 @@ async def process_document(request: ProcessDocumentRequest, http_request: Reques
                     return sig_rejection
 
         # Step 1: Extract text
-        extraction_result = await asyncio.to_thread(
-            text_extractor.extract,
-            safe_file_path,
-            file_type_val
-        )
+        ingestion_coordinator.set_stage(request.document_id, "extracting")
+        try:
+            extraction_result = await asyncio.to_thread(
+                text_extractor.extract,
+                safe_file_path,
+                file_type_val
+            )
+        except ValueError as val_err:
+            logger.warning(f"Terminal extraction rejection for doc {request.document_id}: {val_err}")
+            return JSONResponse(
+                status_code=400,
+                content=ProcessDocumentResponse(
+                    success=False,
+                    document_id=request.document_id,
+                    error=str(val_err),
+                ).model_dump(),
+            )
 
         abort_resp = await _check_abort_processing(http_request, request.owner_id, cancel_event, request.document_id, job_id=job_id)
         if abort_resp is not None:
@@ -562,6 +597,7 @@ async def process_document(request: ProcessDocumentRequest, http_request: Reques
             )
         
         # Step 3: Clean text
+        ingestion_coordinator.set_stage(request.document_id, "processing")
         cleaned_text = clean_text(extraction_result['text'])
         
         # Step 4: Chunk document
@@ -589,6 +625,8 @@ async def process_document(request: ProcessDocumentRequest, http_request: Reques
         ocr_conf = metadata.get('ocr_confidence')
         for c in chunks:
             c_meta = c.setdefault('metadata', {})
+            if request.revision_number is not None:
+                c_meta['revision_number'] = int(request.revision_number)
             if ocr_warning:
                 c_meta['ocr_quality_warning'] = True
             if ocr_conf is not None:
@@ -599,6 +637,7 @@ async def process_document(request: ProcessDocumentRequest, http_request: Reques
             return abort_resp
 
         # Step 7: Generate embeddings
+        ingestion_coordinator.set_stage(request.document_id, "embedding")
         chunk_texts = [c['text'] for c in chunks]
         embeddings = await asyncio.to_thread(embedding_service.generate_batch, chunk_texts) if chunk_texts else []
         
@@ -607,6 +646,7 @@ async def process_document(request: ProcessDocumentRequest, http_request: Reques
             return abort_resp
 
         # Step 8 & 9: Atomically store in Qdrant and BM25 only if lock & tombstones are valid
+        ingestion_coordinator.set_stage(request.document_id, "indexing")
         try:
             commit_outcome = ingestion_coordinator.commit_indexed_chunks(
                 owner_id=request.owner_id,
@@ -617,6 +657,7 @@ async def process_document(request: ProcessDocumentRequest, http_request: Reques
                 target_collection=request.target_collection,
                 skip_bm25_update=request.skip_bm25_update,
                 job_id=job_id,
+                workspace_id=request.workspace_id,
             )
         except RedisCoordinationError as lock_err:
             logger.warning(f"Aborted vector commit for document {request.document_id} due to Redis coordination loss: {lock_err}")
@@ -686,6 +727,17 @@ async def process_document(request: ProcessDocumentRequest, http_request: Reques
         if temp_file_path:
             _remove_file_quietly(temp_file_path)
         ingestion_coordinator.finish_job(request.owner_id, job_id, request.document_id)
+
+@router.get("/stage/{document_id}")
+async def get_processing_stage(
+    document_id: str = Path(..., min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+):
+    """Return current in-flight processing stage for a document (or None if idle)."""
+    return {
+        "document_id": document_id,
+        "stage": ingestion_coordinator.get_stage(document_id),
+    }
+
 
 @router.post("/cleanup-user", response_model=CleanupUserResponse)
 async def cleanup_user_data(request: CleanupUserRequest):
@@ -847,6 +899,65 @@ async def rebuild_bm25_index():
         return JSONResponse(
             status_code=500,
             content={"success": False, "error": "Unable to rebuild search index right now. Please try again."},
+        )
+
+
+@router.post("/backfill-workspace")
+async def backfill_workspace_payloads(request: BackfillWorkspaceRequest):
+    """Paginated, idempotent Qdrant workspace_id backfill + in-memory BM25 sync without re-embedding."""
+    try:
+        results = []
+        any_conflict = False
+        all_complete = True
+        need_bm25_sync = (not request.dry_run) and (not bm25_service.uses_qdrant_source())
+
+        for item in request.mappings:
+            qdrant_res = await asyncio.to_thread(
+                vector_store.backfill_workspace_for_owner,
+                item.owner_id,
+                item.workspace_id,
+                dry_run=request.dry_run,
+            )
+            bm25_res = None
+            if qdrant_res.get("conflict"):
+                any_conflict = True
+                all_complete = False
+            else:
+                if need_bm25_sync:
+                    bm25_res = bm25_service.backfill_workspace(
+                        item.owner_id,
+                        item.workspace_id,
+                        rebuild=False,
+                    )
+                    if bm25_res.get("conflict"):
+                        any_conflict = True
+                        all_complete = False
+                if not qdrant_res.get("complete"):
+                    all_complete = False
+
+            results.append({
+                **qdrant_res,
+                **({"bm25": bm25_res} if bm25_res is not None else {}),
+            })
+
+        if need_bm25_sync and request.rebuild_bm25 and not any_conflict:
+            bm25_service._rebuild_index()
+
+        status_code = 409 if any_conflict else 200
+        return JSONResponse(
+            status_code=status_code,
+            content={
+                "success": not any_conflict,
+                "dry_run": bool(request.dry_run),
+                "complete": bool(all_complete),
+                "results": results,
+            },
+        )
+    except Exception as e:
+        logger.error(f"Workspace backfill failed: {e}", exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "error": "Unable to backfill workspace metadata right now."},
         )
 
 @router.delete("/{document_id}")

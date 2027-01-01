@@ -1,23 +1,27 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate, useSearchParams, useLocation, Link } from 'react-router-dom';
 import {
-  FileText, FileType, File, Image, Download, Trash2, RefreshCw, BookOpen,
+  File, Download, Trash2, RefreshCw, BookOpen,
   ChevronRight, Clock, HardDrive, Layers, Tag, Save, AlertCircle,
-  CheckCircle, Loader, ChevronDown, ChevronUp, Eye, LifeBuoy,
+  CheckCircle, Loader, ChevronDown, ChevronUp, Eye, LifeBuoy, MessageSquare, Folder,
 } from 'lucide-react';
 import {
   getDocument, updateDocument, deleteDocument,
-  downloadDocument, summarizeDocument, reprocessDocument,
+  downloadDocument, getDocumentSummary, summarizeDocument, reprocessDocument,
 } from '../api/documentApi';
+import * as collectionApi from '../api/collectionApi';
+import * as tagApi from '../api/tagApi';
 import Button from '../components/common/Button';
 import Card from '../components/common/Card';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import FeedbackModal from '../components/feedback/FeedbackModal';
 import DocumentPreviewModal from '../components/documents/DocumentPreviewModal';
+import { Edit3 } from 'lucide-react';
+import { getLabelColorStyle } from '../utils/organizationColors';
+import { getFileIconComponent } from '../utils/fileFormatUtils';
+import { sanitizeMarkdownHref } from '../utils/chatExport';
 import ReactMarkdown from 'react-markdown';
 import toast from 'react-hot-toast';
-
-const fileIcons = { pdf: FileText, docx: FileType, txt: File, jpg: Image, jpeg: Image, png: Image };
 
 const formatSize = (b) => {
   if (!b) return '—';
@@ -45,6 +49,8 @@ const DocumentDetailPage = () => {
 
   const [doc, setDoc] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [saving, setSaving] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
   const [reprocessing, setReprocessing] = useState(false);
@@ -61,6 +67,13 @@ const DocumentDetailPage = () => {
   const [editDesc, setEditDesc] = useState('');
   const [summary, setSummary] = useState(null);
   const [keyPoints, setKeyPoints] = useState([]);
+  const [summaryMeta, setSummaryMeta] = useState({ generatedAt: null, model: null, provider: null, cached: false });
+  const [summaryError, setSummaryError] = useState(null);
+  const [folders, setFolders] = useState([]);
+  const [allTags, setAllTags] = useState([]);
+  const [selectedFolderId, setSelectedFolderId] = useState('');
+  const [selectedTagIds, setSelectedTagIds] = useState([]);
+  const [savingOrg, setSavingOrg] = useState(false);
 
   const handleClosePreview = () => {
     setShowPreviewModal(false);
@@ -72,22 +85,111 @@ const DocumentDetailPage = () => {
     }
   };
 
+  const applySummaryPayload = (payload = {}) => {
+    const text = typeof payload.summary === 'string'
+      ? payload.summary
+      : (typeof payload.text === 'string' ? payload.text : null);
+    const points = Array.isArray(payload.key_points)
+      ? payload.key_points
+      : (Array.isArray(payload.keyPoints) ? payload.keyPoints : []);
+    if (text && text.trim()) {
+      setSummary(text);
+      setKeyPoints(points);
+      setSummaryMeta({
+        generatedAt: payload.generatedAt || null,
+        model: payload.model || null,
+        provider: payload.provider || null,
+        cached: Boolean(payload.cached),
+      });
+      setSummaryError(null);
+      return true;
+    }
+    return false;
+  };
+
   useEffect(() => {
     const fetchDoc = async () => {
+      setLoading(true);
+      setLoadError(null);
       try {
-        const res = await getDocument(id);
+        const [res, colRes, tagRes] = await Promise.all([
+          getDocument(id),
+          collectionApi.getCollections().catch(() => null),
+          tagApi.getTags().catch(() => null),
+        ]);
         const d = res.data?.data || res.data;
         setDoc(d);
         setEditTitle(d.title || d.originalFilename || '');
         setEditDesc(d.description || '');
-      } catch {
-        toast.error('Document not found');
-        navigate('/documents');
+        setSelectedFolderId(d.folder?._id || (typeof d.folder === 'string' ? d.folder : '') || '');
+        setSelectedTagIds(
+          Array.isArray(d.tags)
+            ? d.tags.map((t) => (typeof t === 'string' ? t : t._id)).filter(Boolean)
+            : []
+        );
+        if (colRes?.data?.data?.collections) {
+          setFolders(colRes.data.data.collections);
+        }
+        if (Array.isArray(tagRes?.data?.data)) {
+          setAllTags(tagRes.data.data);
+        }
+        if (!applySummaryPayload(d.summary) && d.extractedText) {
+          try {
+            const sumRes = await getDocumentSummary(id);
+            const sumData = sumRes.data?.data || sumRes.data;
+            if (sumData?.exists) {
+              applySummaryPayload(sumData);
+            }
+          } catch {
+            // Optional summary cache lookup
+          }
+        }
+      } catch (err) {
+        const status = err?.response?.status;
+        if (status === 404 || status === 400) {
+          toast.error('Document not found');
+          navigate('/documents');
+        } else {
+          const retryAfter = err?.response?.headers?.['retry-after'] || err?.response?.headers?.['Retry-After'];
+          const msg = status === 429
+            ? `Too many requests right now.${retryAfter ? ` Please retry in ~${Math.ceil(Number(retryAfter))}s.` : ' Please wait a moment and retry.'}`
+            : (err?.response?.data?.message || 'Unable to load document right now. Please try again.');
+          setLoadError(msg);
+          toast.error(msg);
+        }
       }
       setLoading(false);
     };
     fetchDoc();
-  }, [id]);
+  }, [id, retryNonce]);
+
+  const handleSaveOrganization = async (e) => {
+    e.preventDefault();
+    setSavingOrg(true);
+    try {
+      const res = await updateDocument(id, {
+        folderId: selectedFolderId || null,
+        tagIds: selectedTagIds,
+      });
+      const updated = res.data?.data || res.data;
+      setDoc((prev) => ({
+        ...prev,
+        folder: updated.folder ?? null,
+        tags: updated.tags ?? [],
+      }));
+      toast.success('Folder and tags updated');
+    } catch (err) {
+      toast.error(err?.response?.data?.message || 'Failed to update folder or tags');
+    } finally {
+      setSavingOrg(false);
+    }
+  };
+
+  const handleToggleDocTag = (tagId) => {
+    setSelectedTagIds((prev) => (
+      prev.includes(tagId) ? prev.filter((t) => t !== tagId) : [...prev, tagId]
+    ));
+  };
 
   useEffect(() => {
     let interval;
@@ -107,6 +209,15 @@ const DocumentDetailPage = () => {
             title: prev.title !== (d.title || d.originalFilename) ? prev.title : d.title,
             description: prev.description !== (d.description || '') ? prev.description : d.description,
           }));
+          if (!applySummaryPayload(d.summary) && d.extractedText && (d.status === 'processed' || d.status === 'completed')) {
+            try {
+              const sumRes = await getDocumentSummary(id);
+              const sumData = sumRes.data?.data || sumRes.data;
+              if (sumData?.exists) applySummaryPayload(sumData);
+            } catch {
+              // Optional summary lookup
+            }
+          }
         } catch {
           // Silent catch for polling
         }
@@ -151,16 +262,25 @@ const DocumentDetailPage = () => {
     }
   };
 
-  const handleSummarize = async () => {
+  const handleSummarize = async (force = false) => {
     setSummarizing(true);
+    setSummaryError(null);
     try {
-      const res = await summarizeDocument(id);
+      const res = await summarizeDocument(id, force ? { force: true } : {});
       const data = res.data?.data || res.data;
-      setSummary(data.summary);
-      setKeyPoints(data.key_points || []);
-      toast.success('Summary generated');
-    } catch {
-      toast.error('Failed to generate summary');
+      if (!applySummaryPayload(data)) {
+        throw new Error('Empty summary response');
+      }
+      toast.success(force ? 'Summary regenerated' : (data.cached ? 'Loaded saved summary' : 'Summary generated'));
+    } catch (err) {
+      const status = err?.response?.status;
+      const retryAfter = err?.response?.headers?.['retry-after'] || err?.response?.headers?.['Retry-After'];
+      let message = err?.response?.data?.message || 'Failed to generate summary';
+      if (status === 429 && retryAfter && !/\d+\s*s/i.test(message)) {
+        message = `${message} (retry in ~${Math.ceil(Number(retryAfter))}s)`;
+      }
+      setSummaryError(message);
+      toast.error(message);
     }
     setSummarizing(false);
   };
@@ -169,7 +289,11 @@ const DocumentDetailPage = () => {
     setReprocessing(true);
     try {
       await reprocessDocument(id);
-      setDoc(prev => ({ ...prev, status: 'processing', aiStatus: 'extracting' }));
+      setDoc(prev => ({ ...prev, status: 'processing', aiStatus: 'extracting', summary: null }));
+      setSummary(null);
+      setKeyPoints([]);
+      setSummaryMeta({ generatedAt: null, model: null, provider: null, cached: false });
+      setSummaryError(null);
       toast.success('Document re-queued for processing');
     } catch {
       toast.error('Reprocess failed');
@@ -184,9 +308,32 @@ const DocumentDetailPage = () => {
       </div>
     );
   }
+  if (loadError) {
+    return (
+      <div className="max-w-lg mx-auto py-16">
+        <Card className="p-6 space-y-4">
+          <div role="alert" className="flex items-start gap-3">
+            <AlertCircle className="h-5 w-5 text-[#B91C1C] dark:text-[#F88B8B] flex-shrink-0 mt-0.5" strokeWidth={1.5} />
+            <div>
+              <h2 className="text-sm font-medium text-[#1F1B16] dark:text-[#E8EDF4]">Unable to load document</h2>
+              <p className="text-xs text-[#5E554A] dark:text-[#A5B1C2] mt-1">{loadError}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button size="sm" onClick={() => setRetryNonce((n) => n + 1)}>
+              Retry
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => navigate('/documents')}>
+              Back to Documents
+            </Button>
+          </div>
+        </Card>
+      </div>
+    );
+  }
   if (!doc) return null;
 
-  const Icon = fileIcons[doc.fileType] || File;
+  const Icon = getFileIconComponent(doc.fileType) || File;
   const pipelineSteps = [
     { key: 'uploaded', label: 'Uploaded' },
     { key: 'extracting', label: 'Extracting' },
@@ -336,49 +483,129 @@ const DocumentDetailPage = () => {
           </Card>
 
           {/* Summary */}
-          {(summary || doc.metadata?.summary_snippet) && (
+          {(summary || doc.metadata?.summary_snippet || doc.extractedText || summarizing || summaryError) && (
             <Card className="p-5 sm:p-6">
-              <h3 className="text-sm font-medium text-[#1F1B16] dark:text-[#E8EDF4] mb-3 flex items-center gap-2">
-                <BookOpen className="h-4 w-4 text-[#1E40AF] dark:text-[#7FA4F0]" strokeWidth={1.5} /> Summary
-              </h3>
-              <div className="text-sm text-[#5E554A] dark:text-[#A5B1C2] leading-relaxed">
-                <ReactMarkdown
-                  components={{
-                    p: ({ node, ...props }) => <p className="mb-2.5 last:mb-0" {...props} />,
-                    ul: ({ node, ...props }) => <ul className="list-disc pl-5 mb-2.5 space-y-1" {...props} />,
-                    ol: ({ node, ...props }) => <ol className="list-decimal pl-5 mb-2.5 space-y-1" {...props} />,
-                    li: ({ node, ...props }) => <li className="leading-relaxed" {...props} />,
-                    h1: ({ node, ...props }) => <h1 className="text-base font-medium text-[#1F1B16] dark:text-[#E8EDF4] mb-2 mt-3 first:mt-0" {...props} />,
-                    h2: ({ node, ...props }) => <h2 className="text-sm font-medium text-[#1F1B16] dark:text-[#E8EDF4] mb-1.5 mt-3 first:mt-0" {...props} />,
-                    h3: ({ node, ...props }) => <h3 className="text-sm font-medium text-[#1F1B16] dark:text-[#E8EDF4] mb-1 mt-2.5 first:mt-0" {...props} />,
-                    strong: ({ node, ...props }) => <strong className="font-medium text-[#1F1B16] dark:text-[#E8EDF4]" {...props} />,
-                    em: ({ node, ...props }) => <em className="italic text-[#1F1B16] dark:text-[#E8EDF4]" {...props} />,
-                    a: ({ node, ...props }) => <a className="text-[#1E40AF] dark:text-[#7FA4F0] hover:underline" {...props} />,
-                    code: ({ node, inline, ...props }) =>
-                      inline ? (
-                        <code className="bg-[#EFE9DF] dark:bg-[#111720] px-1.5 py-0.5 rounded text-xs font-mono text-[#1F1B16] dark:text-[#E8EDF4]" {...props} />
-                      ) : (
-                        <code className="block bg-[#1F1B16] text-[#F7F4EE] dark:bg-[#0B0F15] dark:text-[#E8EDF4] p-3 rounded-lg text-xs font-mono mb-2.5 overflow-x-auto" {...props} />
-                      ),
-                  }}
-                >
-                  {summary || doc.metadata?.summary_snippet}
-                </ReactMarkdown>
-              </div>
-              {keyPoints.length > 0 && (
-                <div className="mt-4 pt-4 border-t border-[#1F1B16]/8 dark:border-[#E6EBF2]/10">
-                  <h4 className="text-xs font-medium text-[#7B7266] dark:text-[#7D8A9C] mb-2.5">Key points</h4>
-                  <ul className="space-y-2">
-                    {keyPoints.map((point, i) => (
-                      <li key={i} className="flex items-start gap-2.5 text-sm text-[#5E554A] dark:text-[#A5B1C2]">
-                        <span className="h-5 w-5 rounded-md bg-[#EFE9DF] text-[#1F1B16] dark:bg-[#1C2533] dark:text-[#E8EDF4] font-mono flex items-center justify-center text-xs tabular-nums flex-shrink-0 mt-0.5">
-                          {i + 1}
-                        </span>
-                        <span className="leading-relaxed">{point}</span>
-                      </li>
-                    ))}
-                  </ul>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <h3 className="text-sm font-medium text-[#1F1B16] dark:text-[#E8EDF4] flex items-center gap-2">
+                  <BookOpen className="h-4 w-4 text-[#1E40AF] dark:text-[#7FA4F0]" strokeWidth={1.5} /> Summary
+                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  {summaryMeta.generatedAt && (
+                    <span className="text-[11px] font-mono text-[#7B7266] dark:text-[#7D8A9C]">
+                      Saved {formatDate(summaryMeta.generatedAt)}{summaryMeta.model ? ` · ${summaryMeta.model}` : ''}
+                    </span>
+                  )}
+                  {doc.extractedText && (
+                    <Button
+                      onClick={() => handleSummarize(Boolean(summary))}
+                      variant="outline"
+                      size="sm"
+                      disabled={summarizing}
+                      leftIcon={
+                        summarizing ? (
+                          <Loader className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        )
+                      }
+                    >
+                      {summarizing ? 'Generating' : (summary ? 'Regenerate' : 'Generate summary')}
+                    </Button>
+                  )}
                 </div>
+              </div>
+
+              {summaryError && (
+                <div
+                  role="alert"
+                  className="mb-3 rounded-lg border border-[#B91C1C]/25 bg-[#FEF2F2] dark:border-[#F87171]/25 dark:bg-[#2C1619] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <span className="text-[#991B1B] dark:text-[#FCA5A5]">{summaryError}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleSummarize(Boolean(summary))}
+                    disabled={summarizing}
+                    className="font-medium text-[#B91C1C] dark:text-[#F88B8B] hover:underline"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {summarizing && !summary ? (
+                <div className="flex items-center gap-2 py-4 text-sm text-[#5E554A] dark:text-[#A5B1C2]">
+                  <Loader className="h-4 w-4 animate-spin text-[#1E40AF] dark:text-[#7FA4F0]" strokeWidth={1.5} />
+                  <span>Generating document summary and key takeaways...</span>
+                </div>
+              ) : (summary || doc.metadata?.summary_snippet) ? (
+                <>
+                  <div className="text-sm text-[#5E554A] dark:text-[#A5B1C2] leading-relaxed">
+                    <ReactMarkdown
+                      components={{
+                        p: ({ node, ...props }) => <p className="mb-2.5 last:mb-0" {...props} />,
+                        ul: ({ node, ...props }) => <ul className="list-disc pl-5 mb-2.5 space-y-1" {...props} />,
+                        ol: ({ node, ...props }) => <ol className="list-decimal pl-5 mb-2.5 space-y-1" {...props} />,
+                        li: ({ node, ...props }) => <li className="leading-relaxed" {...props} />,
+                        h1: ({ node, ...props }) => <h1 className="text-base font-medium text-[#1F1B16] dark:text-[#E8EDF4] mb-2 mt-3 first:mt-0" {...props} />,
+                        h2: ({ node, ...props }) => <h2 className="text-sm font-medium text-[#1F1B16] dark:text-[#E8EDF4] mb-1.5 mt-3 first:mt-0" {...props} />,
+                        h3: ({ node, ...props }) => <h3 className="text-sm font-medium text-[#1F1B16] dark:text-[#E8EDF4] mb-1 mt-2.5 first:mt-0" {...props} />,
+                        blockquote: ({ node, ...props }) => (
+                          <blockquote
+                            className="border-l-2 border-[#1E40AF]/35 dark:border-[#7FA4F0]/45 pl-3 my-2 text-[#5E554A] dark:text-[#A5B1C2] italic"
+                            {...props}
+                          />
+                        ),
+                        strong: ({ node, ...props }) => <strong className="font-medium text-[#1F1B16] dark:text-[#E8EDF4]" {...props} />,
+                        em: ({ node, ...props }) => <em className="italic text-[#1F1B16] dark:text-[#E8EDF4]" {...props} />,
+                        a: ({ node, href, children, ...props }) => {
+                          const safeHref = sanitizeMarkdownHref(href);
+                          if (!safeHref) {
+                            return <span className="text-[#5E554A] dark:text-[#A5B1C2]">{children}</span>;
+                          }
+                          const isExternal = /^https?:/i.test(safeHref);
+                          return (
+                            <a
+                              href={safeHref}
+                              target={isExternal ? '_blank' : undefined}
+                              rel={isExternal ? 'noopener noreferrer' : undefined}
+                              className="text-[#1E40AF] dark:text-[#7FA4F0] hover:underline break-all"
+                              {...props}
+                            >
+                              {children}
+                            </a>
+                          );
+                        },
+                        code: ({ node, inline, ...props }) =>
+                          inline ? (
+                            <code className="bg-[#EFE9DF] dark:bg-[#111720] px-1.5 py-0.5 rounded text-xs font-mono text-[#1F1B16] dark:text-[#E8EDF4]" {...props} />
+                          ) : (
+                            <code className="block bg-[#1F1B16] text-[#F7F4EE] dark:bg-[#0B0F15] dark:text-[#E8EDF4] p-3 rounded-lg text-xs font-mono mb-2.5 overflow-x-auto" {...props} />
+                          ),
+                      }}
+                    >
+                      {summary || doc.metadata?.summary_snippet}
+                    </ReactMarkdown>
+                  </div>
+                  {keyPoints.length > 0 && (
+                    <div className="mt-4 pt-4 border-t border-[#1F1B16]/8 dark:border-[#E6EBF2]/10">
+                      <h4 className="text-xs font-medium text-[#7B7266] dark:text-[#7D8A9C] mb-2.5">Key takeaways</h4>
+                      <ul className="space-y-2">
+                        {keyPoints.map((point, i) => (
+                          <li key={i} className="flex items-start gap-2.5 text-sm text-[#5E554A] dark:text-[#A5B1C2]">
+                            <span className="h-5 w-5 rounded-md bg-[#EFE9DF] text-[#1F1B16] dark:bg-[#1C2533] dark:text-[#E8EDF4] font-mono flex items-center justify-center text-xs tabular-nums flex-shrink-0 mt-0.5">
+                              {i + 1}
+                            </span>
+                            <span className="leading-relaxed">{point}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p className="text-sm text-[#7B7266] dark:text-[#7D8A9C]">
+                  No saved summary yet. Generate one to persist an AI summary and key takeaways for this document.
+                </p>
               )}
             </Card>
           )}
@@ -516,15 +743,105 @@ const DocumentDetailPage = () => {
             </div>
           </Card>
 
+          {/* Folder & Tags */}
+          <Card className="p-5">
+            <h3 className="text-sm font-medium text-[#1F1B16] dark:text-[#E8EDF4] mb-3 flex items-center gap-2">
+              <Folder className="h-4 w-4 text-[#7B7266] dark:text-[#7D8A9C]" strokeWidth={1.5} />
+              Organization
+            </h3>
+            <form onSubmit={handleSaveOrganization} className="space-y-3">
+              <div>
+                <label
+                  htmlFor="doc-folder-select"
+                  className="block text-xs font-medium text-[#5E554A] dark:text-[#A5B1C2] mb-1"
+                >
+                  Folder
+                </label>
+                <select
+                  id="doc-folder-select"
+                  value={selectedFolderId}
+                  onChange={(e) => setSelectedFolderId(e.target.value)}
+                  className="w-full h-9 px-2.5 bg-[#F7F4EE] dark:bg-[#0F141B] border border-[#1F1B16]/15 dark:border-[#E6EBF2]/15 rounded-lg text-xs text-[#1F1B16] dark:text-[#E8EDF4] focus:outline-none focus:border-[#1E40AF] dark:focus:border-[#6B93EA]"
+                >
+                  <option value="">Unfiled</option>
+                  {folders.map((f) => (
+                    <option key={f._id} value={f._id}>{f.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <span className="block text-xs font-medium text-[#5E554A] dark:text-[#A5B1C2] mb-1.5">
+                  Tags
+                </span>
+                {allTags.length === 0 ? (
+                  <p className="text-xs text-[#7B7266] dark:text-[#7D8A9C]">
+                    No tags yet. Create tags from the Documents page.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {allTags.map((t) => {
+                      const active = selectedTagIds.includes(t._id);
+                      const style = getLabelColorStyle(t.color);
+                      return (
+                        <button
+                          key={t._id}
+                          type="button"
+                          onClick={() => handleToggleDocTag(t._id)}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs border transition-colors ${
+                            active
+                              ? `${style.pill} font-medium ring-1 ring-current`
+                              : 'bg-[#F7F4EE] dark:bg-[#0F141B] text-[#5E554A] dark:text-[#A5B1C2] border-[#1F1B16]/12 dark:border-[#E6EBF2]/12 hover:bg-[#EFE9DF] dark:hover:bg-[#1C2533]'
+                          }`}
+                        >
+                          <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
+                          {t.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              <Button
+                type="submit"
+                variant="outline"
+                size="sm"
+                className="w-full justify-center"
+                isLoading={savingOrg}
+                leftIcon={<Save className="h-3.5 w-3.5" strokeWidth={1.5} />}
+              >
+                Save organization
+              </Button>
+            </form>
+          </Card>
+
           {/* Actions */}
           <Card className="p-5 space-y-2">
+            {['docx', 'md', 'txt', 'csv', 'xlsx', 'pdf'].includes(String(doc.fileType || '').toLowerCase()) && (
+              <Button
+                onClick={() => navigate(`/documents/${doc._id}/edit`)}
+                variant="primary"
+                className="w-full justify-center"
+                leftIcon={<Edit3 className="h-4 w-4" strokeWidth={1.5} />}
+              >
+                {doc.fileType === 'pdf' ? 'Annotate PDF in Studio' : 'Open in Studio'}
+              </Button>
+            )}
             <Button
               onClick={() => setShowPreviewModal(true)}
-              variant="primary"
+              variant="outline"
               className="w-full justify-center"
               leftIcon={<Eye className="h-4 w-4" strokeWidth={1.5} />}
             >
               View document file
+            </Button>
+            <Button
+              onClick={() => navigate(`/chat?doc=${doc._id}`)}
+              variant="outline"
+              className="w-full justify-center"
+              disabled={!(doc.status === 'processed' || doc.status === 'completed')}
+              leftIcon={<MessageSquare className="h-4 w-4" strokeWidth={1.5} />}
+            >
+              Chat with this document
             </Button>
             <Button
               onClick={handleDownload}
@@ -535,7 +852,7 @@ const DocumentDetailPage = () => {
               Download original
             </Button>
             <Button
-              onClick={handleSummarize}
+              onClick={() => handleSummarize(Boolean(summary))}
               variant="outline"
               className="w-full justify-center"
               leftIcon={
@@ -547,7 +864,7 @@ const DocumentDetailPage = () => {
               }
               disabled={summarizing || !doc.extractedText}
             >
-              {summarizing ? 'Generating' : 'Generate summary'}
+              {summarizing ? 'Generating' : (summary ? 'Regenerate summary' : 'Generate summary')}
             </Button>
             <Button
               onClick={handleReprocess}

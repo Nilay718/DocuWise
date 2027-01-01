@@ -4,9 +4,16 @@ import config from '../config/index.js';
 import ChatMessage from '../models/ChatMessage.js';
 import ChatSession from '../models/ChatSession.js';
 import Document from '../models/Document.js';
+import DocumentRevision from '../models/DocumentRevision.js';
+import PdfAnnotation from '../models/PdfAnnotation.js';
 import Feedback from '../models/Feedback.js';
 import Notification from '../models/Notification.js';
 import User from '../models/User.js';
+import Workspace from '../models/Workspace.js';
+import WorkspaceMember from '../models/WorkspaceMember.js';
+import Collection from '../models/Collection.js';
+import Tag from '../models/Tag.js';
+import SavedSearch from '../models/SavedSearch.js';
 import ApiError from '../utils/ApiError.js';
 import {
   isTransientHttpError,
@@ -302,6 +309,8 @@ class AdminService {
     const sessionIds = sessions.map((s) => s._id);
     const feedbacks = await Feedback.find({ userId: targetUser._id }).select('_id');
     const feedbackIds = feedbacks.map((f) => f._id);
+    const ownedWorkspaces = await Workspace.find({ owner: targetUser._id }).select('_id');
+    const ownedWorkspaceIds = ownedWorkspaces.map((w) => w._id);
 
     const completedSteps = [];
     const failedSteps = [];
@@ -342,16 +351,33 @@ class AdminService {
       throw apiErr;
     }
 
-    // Step 2: Delete original uploaded files from configured storage (local UPLOAD_DIR or S3).
+    // Step 2: Delete original, active, and revision uploaded files from configured storage (local UPLOAD_DIR or S3).
     const activeStorage = options.storageService || storageService;
+    const docObjectIds = docs.map((d) => d._id);
+    const allUserRevisions = docObjectIds.length > 0
+      ? await DocumentRevision.find({ documentId: { $in: docObjectIds } }).lean().catch(() => [])
+      : [];
+    const revisionsByDocId = new Map();
+    for (const rev of allUserRevisions) {
+      const k = String(rev.documentId);
+      if (!revisionsByDocId.has(k)) revisionsByDocId.set(k, []);
+      revisionsByDocId.get(k).push(rev);
+    }
+
     const cleanedDocObjectIds = [];
     const failedFiles = [];
     let filesDeleted = 0;
 
     for (const doc of docs) {
       try {
-        const res = await this._deleteUploadedFile(doc, uploadDir, activeStorage);
-        if (res.deleted) filesDeleted += 1;
+        const docRevs = revisionsByDocId.get(doc._id.toString()) || [];
+        if (typeof activeStorage.deleteAllDocumentArtifacts === 'function') {
+          const results = await activeStorage.deleteAllDocumentArtifacts(doc, docRevs, { uploadDir });
+          filesDeleted += results.filter((r) => r?.deleted).length;
+        } else {
+          const res = await this._deleteUploadedFile(doc, uploadDir, activeStorage);
+          if (res.deleted) filesDeleted += 1;
+        }
         cleanedDocObjectIds.push(doc._id);
       } catch (err) {
         failedFiles.push({
@@ -398,6 +424,8 @@ class AdminService {
     let orphanedAdminNotifDelRes = { deletedCount: 0 };
     let feedbackDelRes = { deletedCount: 0 };
     let docDelRes = { deletedCount: 0 };
+    let wsMemberDelRes = { deletedCount: 0 };
+    let wsDelRes = { deletedCount: 0 };
 
     try {
       if (sessionIds.length > 0) {
@@ -417,7 +445,33 @@ class AdminService {
         );
       }
       feedbackDelRes = await Feedback.deleteMany({ userId: targetUser._id });
+      const revDeleteFilter = {
+        $or: [
+          ...(docObjectIds.length > 0 ? [{ documentId: { $in: docObjectIds } }] : []),
+          ...(ownedWorkspaceIds.length > 0 ? [{ workspace: { $in: ownedWorkspaceIds } }] : []),
+          { createdBy: targetUser._id },
+        ],
+      };
+      await DocumentRevision.deleteMany(revDeleteFilter);
+      await PdfAnnotation.deleteMany({
+        $or: [
+          ...(docObjectIds.length > 0 ? [{ documentId: { $in: docObjectIds } }] : []),
+          ...(ownedWorkspaceIds.length > 0 ? [{ workspace: { $in: ownedWorkspaceIds } }] : []),
+          { author: targetUser._id },
+        ],
+      });
       docDelRes = await Document.deleteMany({ owner: targetUser._id });
+      await SavedSearch.deleteMany({ user: targetUser._id });
+      const orgFilter = ownedWorkspaceIds.length > 0
+        ? { $or: [{ createdBy: targetUser._id }, { workspace: { $in: ownedWorkspaceIds } }] }
+        : { createdBy: targetUser._id };
+      await Tag.deleteMany(orgFilter);
+      await Collection.deleteMany(orgFilter);
+      const memberDeleteFilter = ownedWorkspaceIds.length > 0
+        ? { $or: [{ user: targetUser._id }, { workspace: { $in: ownedWorkspaceIds } }] }
+        : { user: targetUser._id };
+      wsMemberDelRes = await WorkspaceMember.deleteMany(memberDeleteFilter);
+      wsDelRes = await Workspace.deleteMany({ owner: targetUser._id });
       completedSteps.push('mongodb_owned_records');
     } catch (err) {
       failedSteps.push({
@@ -442,7 +496,7 @@ class AdminService {
     }
 
     // Step 4: Final ownership verification gate before removing the User record.
-    const [remDocs, remSessions, remNotifs, remOrphanedAdminNotifs, remFeedback] = await Promise.all([
+    const [remDocs, remSessions, remNotifs, remOrphanedAdminNotifs, remFeedback, remWorkspaces, remWorkspaceMembers, remCollections, remTags, remSavedSearches] = await Promise.all([
       Document.countDocuments({ owner: targetUser._id }),
       ChatSession.countDocuments({ user: targetUser._id }),
       Notification.countDocuments({ recipient: targetUser._id }),
@@ -450,6 +504,11 @@ class AdminService {
         ? Notification.countDocuments({ referenceType: 'feedback', referenceId: { $in: feedbackIds } })
         : 0,
       Feedback.countDocuments({ userId: targetUser._id }),
+      Workspace.countDocuments({ owner: targetUser._id }),
+      WorkspaceMember.countDocuments({ user: targetUser._id }),
+      Collection.countDocuments({ createdBy: targetUser._id }),
+      Tag.countDocuments({ createdBy: targetUser._id }),
+      SavedSearch.countDocuments({ user: targetUser._id }),
     ]);
     const activeIngestionRemaining = tracker.getActiveCount(targetUserIdStr);
 
@@ -459,6 +518,11 @@ class AdminService {
       remNotifs > 0 ||
       remOrphanedAdminNotifs > 0 ||
       remFeedback > 0 ||
+      remWorkspaces > 0 ||
+      remWorkspaceMembers > 0 ||
+      remCollections > 0 ||
+      remTags > 0 ||
+      remSavedSearches > 0 ||
       activeIngestionRemaining > 0
     ) {
       failedSteps.push({
@@ -470,6 +534,8 @@ class AdminService {
           notifications: remNotifs,
           orphanedAdminFeedbackNotifications: remOrphanedAdminNotifs,
           feedback: remFeedback,
+          workspaces: remWorkspaces,
+          workspaceMembers: remWorkspaceMembers,
           activeIngestionJobs: activeIngestionRemaining,
         },
       });
@@ -508,6 +574,8 @@ class AdminService {
         notificationsDeleted: notifDelRes.deletedCount || 0,
         orphanedAdminFeedbackNotificationsDeleted: orphanedAdminNotifDelRes.deletedCount || 0,
         feedbackDeleted: feedbackDelRes.deletedCount || 0,
+        workspacesDeleted: wsDelRes.deletedCount || 0,
+        workspaceMembersDeleted: wsMemberDelRes.deletedCount || 0,
         qdrantCleared: Boolean(aiCleanupResult?.qdrant_deleted ?? true),
         bm25RemovedDocuments: aiCleanupResult?.bm25_removed_documents ?? 0,
         bm25Rebuilt: Boolean(aiCleanupResult?.bm25_rebuilt ?? true),

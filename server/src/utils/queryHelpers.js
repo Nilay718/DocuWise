@@ -3,18 +3,27 @@
  */
 export const buildFileTypeFilter = (fileType) => {
   if (!fileType) return undefined;
-  const types = String(fileType)
+  const rawTypes = String(fileType)
     .split(',')
     .map((t) => t.trim().toLowerCase())
     .filter(Boolean);
-  if (types.includes('image') || types.includes('images')) {
-    return { $in: ['jpg', 'jpeg', 'png'] };
+
+  const expanded = [];
+  for (const t of rawTypes) {
+    if (t === 'image' || t === 'images') {
+      for (const imgExt of ['jpg', 'jpeg', 'png']) {
+        if (!expanded.includes(imgExt)) expanded.push(imgExt);
+      }
+    } else if (!expanded.includes(t)) {
+      expanded.push(t);
+    }
   }
-  if (types.length > 1) {
-    return { $in: types };
+
+  if (expanded.length > 1) {
+    return { $in: expanded };
   }
-  if (types.length === 1) {
-    return types[0];
+  if (expanded.length === 1) {
+    return expanded[0];
   }
   return undefined;
 };

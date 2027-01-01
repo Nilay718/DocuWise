@@ -13,6 +13,7 @@ import {
   LogOut,
   LifeBuoy,
   Inbox,
+  Edit3,
 } from 'lucide-react';
 import BrandMark from './BrandMark';
 
@@ -23,14 +24,19 @@ const Sidebar = ({ isOpen, onClose }) => {
     { name: 'Home', path: '/', icon: Home },
     { name: 'Dashboard', path: '/dashboard', icon: LayoutDashboard },
     { name: 'Documents', path: '/documents', icon: Files },
+    { name: 'Studio', path: '/studio/new', icon: Edit3 },
     { name: 'Upload', path: '/upload', icon: UploadCloud },
     { name: 'Search', path: '/search', icon: Search },
     { name: 'AI Chat', path: '/chat', icon: MessageSquare },
     { name: 'Feedback', path: '/feedback', icon: LifeBuoy },
   ];
 
+  const visibleNavItems = user?.role === 'admin'
+    ? navItems.filter((item) => item.path !== '/')
+    : navItems;
+
   const adminItems = [
-    { name: 'Admin Dashboard', path: '/admin', icon: Settings },
+    { name: 'Admin Panel', path: '/admin', icon: Settings },
     { name: 'Users', path: '/admin/users', icon: Users },
     { name: 'Feedback Inbox', path: '/admin/feedback', icon: Inbox },
   ];
@@ -87,7 +93,7 @@ const Sidebar = ({ isOpen, onClose }) => {
         {/* Logo */}
         <div className="h-14 border-b border-[#1F1B16]/8 dark:border-[#E6EBF2]/10 flex-shrink-0">
           <Link
-            to={user?.role === 'admin' ? '/admin' : '/welcome'}
+            to={user?.role === 'admin' ? '/admin' : '/'}
             onClick={() => onClose?.()}
             aria-label={user?.role === 'admin' ? 'DocuWise Admin Dashboard' : 'DocuWise Home'}
             className="flex items-center w-full h-full px-5 cursor-pointer hover:bg-[#E7E0D3]/60 dark:hover:bg-[#232E3F] transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1E40AF]/30 dark:focus-visible:ring-[#6B93EA]/40"
@@ -101,7 +107,7 @@ const Sidebar = ({ isOpen, onClose }) => {
           <div>
             <p className="px-3 text-xs font-medium text-[#7B7266] dark:text-[#7D8A9C] mb-2">Workspace</p>
             <div className="space-y-1">
-              {navItems.map((item) => (
+              {visibleNavItems.map((item) => (
                 <NavLinkItem key={item.path} item={item} />
               ))}
             </div>

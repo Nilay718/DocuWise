@@ -36,7 +36,7 @@ export const createCorsOptions = (rawOriginOverride = null) => {
       return callback(new ApiError(403, 'Origin not allowed by CORS', 'CORS_NOT_ALLOWED'));
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Workspace-Id'],
     credentials: true,
   };
 };

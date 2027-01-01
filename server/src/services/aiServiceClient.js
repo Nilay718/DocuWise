@@ -182,6 +182,19 @@ class AIServiceClient {
     return response.data;
   }
 
+  async backfillWorkspaces(mappings = [], { dryRun = false, rebuildBm25 = true } = {}) {
+    this._assertKeyConfiguredIfProduction();
+    const response = await this.client.post('/process/backfill-workspace', {
+      mappings: mappings.map((m) => ({
+        owner_id: String(m.ownerId ?? m.owner_id),
+        workspace_id: String(m.workspaceId ?? m.workspace_id),
+      })),
+      dry_run: Boolean(dryRun),
+      rebuild_bm25: Boolean(rebuildBm25),
+    });
+    return response.data;
+  }
+
   async getCollectionStatus() {
     this._assertKeyConfiguredIfProduction();
     const response = await this.client.get('/process/collections/status');
@@ -213,6 +226,42 @@ class AIServiceClient {
     return response.data;
   }
 
+  async getProcessingStage(documentId) {
+    if (!documentId) return null;
+    try {
+      const response = await this.client.get(`/process/stage/${encodeURIComponent(String(documentId))}`, {
+        timeout: 800,
+      });
+      return response.data?.stage || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async inspectStudioDocument(data) {
+    this._assertKeyConfiguredIfProduction();
+    const response = await this.client.post('/studio/inspect-document', data, {
+      timeout: config.aiService.requestTimeoutMs || 90000,
+    });
+    return response.data;
+  }
+
+  async buildStudioDocument(data) {
+    this._assertKeyConfiguredIfProduction();
+    const response = await this.client.post('/studio/build-document', data, {
+      timeout: config.aiService.requestTimeoutMs || 90000,
+    });
+    return response.data;
+  }
+
+  async writingAssist(data) {
+    this._assertKeyConfiguredIfProduction();
+    const response = await this.client.post('/studio/writing-assist', data, {
+      timeout: config.aiService.requestTimeoutMs || 90000,
+    });
+    return response.data;
+  }
+
   async health() {
     try {
       const response = await this.client.get('/health', { timeout: 5000 });
@@ -222,5 +271,75 @@ class AIServiceClient {
     }
   }
 }
+
+export const classifyUpstreamAiError = (
+  err,
+  payload = null,
+  defaultMessage = 'Unable to process your request right now. Please try again.'
+) => {
+  if (err instanceof ApiError) return err;
+
+  const upstreamStatus = err?.response?.status;
+  const responseData = err?.response?.data || payload || {};
+  const errorCode = responseData?.error_code;
+  const axiosCode = err?.code;
+  const rawRetryAfter =
+    err?.response?.headers?.['retry-after'] ??
+    err?.response?.headers?.['Retry-After'] ??
+    responseData?.retry_after;
+  const parsedRetry = Number(rawRetryAfter);
+  const retryAfterSeconds = Number.isFinite(parsedRetry) && parsedRetry > 0
+    ? Math.min(60, Math.ceil(parsedRetry))
+    : null;
+
+  if (upstreamStatus === 429 || errorCode === 'AI_RATE_LIMITED') {
+    return new ApiError(
+      429,
+      'The AI service is receiving too many requests right now. Please wait a moment and try again.',
+      'AI_RATE_LIMITED',
+      true,
+      '',
+      null,
+      retryAfterSeconds || 5
+    );
+  }
+
+  if (
+    upstreamStatus === 504 ||
+    errorCode === 'AI_PROVIDER_TIMEOUT' ||
+    axiosCode === 'ECONNABORTED' ||
+    axiosCode === 'ETIMEDOUT'
+  ) {
+    return new ApiError(
+      504,
+      'The AI service timed out while generating a response. Please try again.',
+      'AI_PROVIDER_TIMEOUT'
+    );
+  }
+
+  if (upstreamStatus === 502 || errorCode === 'AI_EMPTY_RESPONSE') {
+    return new ApiError(
+      502,
+      'The AI service returned an empty response. Please try again.',
+      'AI_EMPTY_RESPONSE'
+    );
+  }
+
+  if (
+    upstreamStatus === 503 ||
+    errorCode === 'AI_PROVIDER_UNAVAILABLE' ||
+    axiosCode === 'ECONNREFUSED' ||
+    axiosCode === 'ENOTFOUND' ||
+    (err && !err.response)
+  ) {
+    return new ApiError(
+      503,
+      'The AI service is temporarily unavailable. Please try again in a moment.',
+      'AI_PROVIDER_UNAVAILABLE'
+    );
+  }
+
+  return new ApiError(502, defaultMessage, errorCode || 'AI_PROCESSING_ERROR');
+};
 
 export default new AIServiceClient();

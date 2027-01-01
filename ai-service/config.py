@@ -122,7 +122,7 @@ def is_placeholder_secret(value: Optional[str]) -> bool:
 
 
 def validate_coordination_settings(settings_obj) -> None:
-    """Require REDIS_URL when running multi-worker or multi-replica AI service deployments."""
+    """Require REDIS_URL for multi-worker/multi-replica AI service and keep in-memory BM25 single-process only."""
     app_env = (getattr(settings_obj, "APP_ENV", "development") or "development").strip().lower()
     redis_url = (getattr(settings_obj, "REDIS_URL", "") or "").strip()
     workers = max(
@@ -131,6 +131,12 @@ def validate_coordination_settings(settings_obj) -> None:
         int(getattr(settings_obj, "AI_REPLICAS", 1) or 1),
     )
     require_lock = bool(getattr(settings_obj, "AI_REQUIRE_DISTRIBUTED_LOCK", False))
+    bm25_backend = (getattr(settings_obj, "BM25_BACKEND", "auto") or "auto").strip().lower()
+    if bm25_backend == "memory" and (app_env == "production" or workers > 1 or require_lock):
+        raise ValueError(
+            "BM25_BACKEND='memory' is restricted to single-process non-production deployments; "
+            "use BM25_BACKEND='auto' or 'qdrant' with Qdrant Server to prevent stale in-memory BM25 state"
+        )
     if (workers > 1 or require_lock) and not redis_url:
         raise ValueError(
             "REDIS_URL must be configured when running multi-worker or multi-replica AI service "

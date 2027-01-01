@@ -14,6 +14,7 @@
     "reset-admin-password": "node src/cli/resetAdminPassword.js",
     "migrate:local-to-s3": "node src/cli/migrateLocalToS3.js",
     "migrate:multilingual": "node src/cli/migrateIndexMultilingual.js",
+    "migrate:workspaces": "node src/cli/migratePersonalWorkspaces.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "dependencies": {

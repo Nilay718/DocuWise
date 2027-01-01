@@ -50,12 +50,18 @@ const userSchema = new mongoose.Schema({
   lastLoginAt: {
     type: Date,
     default: null
+  },
+  defaultWorkspace: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Workspace',
+    default: null
   }
 }, {
   timestamps: true
 });
 
 userSchema.index({ role: 1 });
+userSchema.index({ defaultWorkspace: 1 });
 
 userSchema.pre('save', async function(next) {
   if (!this.isModified('passwordHash')) return next();
@@ -75,6 +81,7 @@ userSchema.methods.comparePassword = async function(candidatePassword) {
 userSchema.methods.toJSON = function() {
   const user = this.toObject();
   delete user.passwordHash;
+  delete user.defaultWorkspace;
   return user;
 };
 

@@ -2,10 +2,12 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   Menu, Bell, Check, XCircle, LifeBuoy,
-  MessageSquare, RefreshCw, Trash2, Loader2, CheckCheck,
+  MessageSquare, RefreshCw, Trash2, Loader2, CheckCheck, Search,
 } from 'lucide-react';
 import Sidebar from './Sidebar';
 import FeedbackModal from '../feedback/FeedbackModal';
+import GlobalQuickSearchModal from './GlobalQuickSearchModal';
+import { isEditableElement } from '../../utils/fileFormatUtils';
 import Button from './Button';
 import ThemeToggle from './ThemeToggle';
 import {
@@ -24,6 +26,7 @@ const Layout = ({ children }) => {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isGlobalFeedbackOpen, setIsGlobalFeedbackOpen] = useState(false);
+  const [isQuickSearchOpen, setIsQuickSearchOpen] = useState(false);
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [loadingNotifs, setLoadingNotifs] = useState(false);
@@ -63,6 +66,7 @@ const Layout = ({ children }) => {
     }
     fetchNotificationData();
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       fetchNotificationData(true);
     }, 30000);
     return () => clearInterval(interval);
@@ -70,6 +74,15 @@ const Layout = ({ children }) => {
 
   useEffect(() => {
     const handleKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        if (isEditableElement(e.target) && !isQuickSearchOpen) {
+          return;
+        }
+        e.preventDefault();
+        setIsNotificationsOpen(false);
+        setIsQuickSearchOpen((prev) => !prev);
+        return;
+      }
       if (e.key === 'Escape' && isNotificationsOpen) {
         setIsNotificationsOpen(false);
         setShowDeleteAllConfirm(false);
@@ -77,7 +90,7 @@ const Layout = ({ children }) => {
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isNotificationsOpen]);
+  }, [isNotificationsOpen, isQuickSearchOpen]);
 
   const handleMarkAsRead = async (id, e) => {
     if (e) e.stopPropagation();
@@ -215,6 +228,8 @@ const Layout = ({ children }) => {
     const path = location.pathname;
     if (path === '/') return 'Home';
     if (path === '/dashboard') return 'Dashboard';
+    if (path === '/studio/new') return 'New document · Studio';
+    if (/^\/documents\/[^/]+\/edit/.test(path)) return 'Document Studio';
     if (path.startsWith('/documents')) return 'Documents';
     if (path === '/upload') return 'Upload documents';
     if (path === '/search') return 'Search';
@@ -230,13 +245,13 @@ const Layout = ({ children }) => {
   const hasReadNotifications = notifications.some(n => n.isRead);
 
   return (
-    <div className="flex h-screen overflow-hidden bg-[#F7F4EE] text-[#1F1B16] dark:bg-[#0F141B] dark:text-[#E8EDF4]">
+    <div className="flex h-screen w-full max-w-full overflow-hidden bg-[#F7F4EE] text-[#1F1B16] dark:bg-[#0F141B] dark:text-[#E8EDF4]">
       <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} />
 
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+      <div className="flex-1 flex flex-col min-w-0 w-full overflow-hidden">
         {/* Top Header */}
         <header className="bg-[#FDFBF7] dark:bg-[#161D27] border-b border-[#1F1B16]/8 dark:border-[#E6EBF2]/10 h-14 flex items-center justify-between px-4 sm:px-6 lg:px-8 z-10 flex-shrink-0">
-          <div className="flex items-center">
+          <div className="flex items-center min-w-0">
             <button
               onClick={() => setIsSidebarOpen(true)}
               className="p-2 -ml-2 mr-2 text-[#5E554A] hover:text-[#1F1B16] dark:text-[#A5B1C2] dark:hover:text-[#E8EDF4] lg:hidden focus:outline-none rounded-lg hover:bg-[#EFE9DF] dark:hover:bg-[#1C2533] transition-colors duration-150"
@@ -244,10 +259,25 @@ const Layout = ({ children }) => {
             >
               <Menu className="h-5 w-5" strokeWidth={1.5} />
             </button>
-            <h1 className="text-base font-medium text-[#1F1B16] dark:text-[#E8EDF4] hidden sm:block">{getPageTitle()}</h1>
+            <h1 className="text-sm sm:text-base font-medium text-[#1F1B16] dark:text-[#E8EDF4] truncate">{getPageTitle()}</h1>
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 relative">
+            {/* Global Quick Search Trigger (Ctrl/Cmd + K) */}
+            <button
+              type="button"
+              onClick={() => setIsQuickSearchOpen(true)}
+              className="inline-flex items-center gap-2 px-2.5 sm:px-3 h-8 text-xs text-[#5E554A] bg-[#EFE9DF]/70 hover:bg-[#EFE9DF] hover:text-[#1F1B16] border border-[#1F1B16]/10 dark:text-[#A5B1C2] dark:bg-[#1C2533] dark:hover:bg-[#232E3F] dark:hover:text-[#E8EDF4] dark:border-[#E6EBF2]/12 rounded-lg transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]/30"
+              aria-label="Quick search documents (Ctrl+K)"
+              title="Quick search (Ctrl+K)"
+            >
+              <Search className="h-3.5 w-3.5 text-[#7B7266] dark:text-[#7D8A9C]" strokeWidth={1.5} />
+              <span className="hidden sm:inline font-medium">Quick search</span>
+              <kbd className="hidden md:inline-block px-1.5 py-0.5 font-mono text-[10px] rounded bg-[#FDFBF7] dark:bg-[#0F141B] border border-[#1F1B16]/10 dark:border-[#E6EBF2]/12 text-[#7B7266] dark:text-[#7D8A9C]">
+                Ctrl+K
+              </kbd>
+            </button>
+
             <ThemeToggle />
 
             {/* Quick Feedback Button */}
@@ -265,6 +295,8 @@ const Layout = ({ children }) => {
               className="h-8 w-8 inline-flex items-center justify-center text-[#5E554A] hover:text-[#1F1B16] dark:text-[#A5B1C2] dark:hover:text-[#E8EDF4] relative focus:outline-none rounded-lg hover:bg-[#EFE9DF] dark:hover:bg-[#1C2533] transition-colors duration-150"
               onClick={() => setIsNotificationsOpen(!isNotificationsOpen)}
               aria-label="Notifications"
+              aria-haspopup="true"
+              aria-expanded={isNotificationsOpen}
             >
               <Bell className="h-4 w-4" strokeWidth={1.5} />
               {unreadCount > 0 && (
@@ -405,12 +437,18 @@ const Layout = ({ children }) => {
         </header>
 
         {/* Main Content Area */}
-        <main className="flex-1 relative overflow-y-auto focus:outline-none bg-[#F7F4EE] dark:bg-[#0F141B] p-6 lg:p-8">
-          <div className="max-w-[1440px] mx-auto">
+        <main className="flex-1 relative overflow-y-auto overflow-x-hidden focus:outline-none bg-[#F7F4EE] dark:bg-[#0F141B] p-3.5 sm:p-6 lg:p-8">
+          <div className="max-w-[1440px] mx-auto w-full min-w-0">
             {children || <Outlet />}
           </div>
         </main>
       </div>
+
+      {/* Global Quick Search Modal (Ctrl/Cmd + K) */}
+      <GlobalQuickSearchModal
+        isOpen={isQuickSearchOpen}
+        onClose={() => setIsQuickSearchOpen(false)}
+      />
 
       {/* Global Feedback Modal */}
       <FeedbackModal
@@ -425,6 +463,9 @@ const Layout = ({ children }) => {
           onClick={() => !isDeletingAll && setShowDeleteAllConfirm(false)}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Delete all notifications?"
             className="bg-[#FDFBF7] dark:bg-[#161D27] border border-[#1F1B16]/12 dark:border-[#E6EBF2]/12 rounded-2xl p-6 max-w-sm w-full shadow-[0_8px_24px_rgba(31,27,22,0.12)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.45)]"
             onClick={(e) => e.stopPropagation()}
           >

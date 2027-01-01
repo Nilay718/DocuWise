@@ -135,12 +135,12 @@ class VectorStore:
         return aliases.get(target, target)
 
     def ensure_payload_indexes(self, force: bool = False, collection_name: Optional[str] = None):
-        """Ensure keyword payload indexes exist on owner_id and document_id for fast filtered server queries."""
+        """Ensure keyword payload indexes exist on owner_id, workspace_id, and document_id."""
         client = self._get_client()
         if not force and not self._is_remote_client(client):
             return
         target_collection = collection_name or self.collection_name
-        for field_name in ("owner_id", "document_id"):
+        for field_name in ("owner_id", "workspace_id", "document_id"):
             try:
                 client.create_payload_index(
                     collection_name=target_collection,
@@ -429,6 +429,7 @@ class VectorStore:
         chunks: list[dict],
         embeddings: list[list[float]],
         replace_existing: bool = True,
+        workspace_id: Optional[str] = None,
     ) -> list[str]:
         """Upsert document chunks with deterministic IDs and prune stale excess chunks on reprocess."""
         doc_id_str = str(document_id)
@@ -456,13 +457,17 @@ class VectorStore:
 
             point_id = deterministic_chunk_point_id(doc_id_str, chunk_idx, occurrence=occ)
             point_ids.append(point_id)
-            
+            normalized_ws = (str(workspace_id).strip() if workspace_id else None) or (
+                str(chunk.get('workspace_id')).strip() if chunk.get('workspace_id') else None
+            )
+
             points.append(PointStruct(
                 id=point_id,
                 vector=embedding,
                 payload={
                     'document_id': doc_id_str,
                     'owner_id': str(owner_id),
+                    'workspace_id': normalized_ws,
                     'chunk_index': chunk_idx,
                     'page_number': chunk.get('page_number'),
                     'text': chunk['text'],
@@ -498,11 +503,14 @@ class VectorStore:
         allowed_document_ids: list[str] = None,
         owner_id: str = None,
         top_k: int = 20,
-        score_threshold: Optional[float] = None
+        score_threshold: Optional[float] = None,
+        workspace_id: Optional[str] = None,
+        workspace_strict: bool = False,
     ) -> list[dict]:
         """Search for similar chunks with permission pre-filtering and optional score threshold."""
         # Fail closed: never execute an unscoped similarity search across all tenants
         normalized_owner = str(owner_id).strip() if owner_id else None
+        normalized_ws = str(workspace_id).strip() if workspace_id else None
         if allowed_document_ids is None and not normalized_owner:
             return []
 
@@ -512,11 +520,15 @@ class VectorStore:
         
         client = self._get_client()
         
-        # Build filter for access control using indexed owner_id and optional explicit document_id subset
+        # Build filter for access control using indexed owner_id, additive workspace_id, and document_id subset
         filter_conditions = []
         if normalized_owner:
             filter_conditions.append(
                 FieldCondition(key='owner_id', match=MatchValue(value=normalized_owner))
+            )
+        if normalized_ws and workspace_strict:
+            filter_conditions.append(
+                FieldCondition(key='workspace_id', match=MatchValue(value=normalized_ws))
             )
         if allowed_document_ids:
             filter_conditions.append(
@@ -533,17 +545,28 @@ class VectorStore:
             score_threshold=score_threshold,
             with_payload=True
         )
-        
-        return [{
-            'id': str(r.id),
-            'score': r.score,
-            'document_id': r.payload.get('document_id'),
-            'owner_id': r.payload.get('owner_id'),
-            'chunk_index': r.payload.get('chunk_index'),
-            'page_number': r.payload.get('page_number'),
-            'text': r.payload.get('text'),
-            'metadata': r.payload.get('metadata', {})
-        } for r in results.points]
+
+        hits = []
+        for r in results.points:
+            pt_ws = r.payload.get('workspace_id')
+            pt_ws_str = str(pt_ws).strip() if pt_ws is not None and str(pt_ws).strip() else None
+            if normalized_ws:
+                if workspace_strict and pt_ws_str != normalized_ws:
+                    continue
+                if not workspace_strict and pt_ws_str is not None and pt_ws_str != normalized_ws:
+                    continue
+            hits.append({
+                'id': str(r.id),
+                'score': r.score,
+                'document_id': r.payload.get('document_id'),
+                'owner_id': r.payload.get('owner_id'),
+                'workspace_id': pt_ws_str,
+                'chunk_index': r.payload.get('chunk_index'),
+                'page_number': r.payload.get('page_number'),
+                'text': r.payload.get('text'),
+                'metadata': r.payload.get('metadata', {})
+            })
+        return hits
 
     def get_document_chunks(self, document_id: str, limit: int = 2) -> list[dict]:
         """Fetch ordered chunks for a specific document_id without similarity cutoff."""
@@ -573,6 +596,7 @@ class VectorStore:
                     'score': 0.0,
                     'document_id': payload.get('document_id'),
                     'owner_id': payload.get('owner_id'),
+                    'workspace_id': payload.get('workspace_id'),
                     'chunk_index': payload.get('chunk_index', 0),
                     'page_number': payload.get('page_number'),
                     'text': payload.get('text', ''),
@@ -731,6 +755,7 @@ class VectorStore:
                         continue
                     documents.setdefault(str(doc_id), []).append({
                         'owner_id': payload.get('owner_id'),
+                        'workspace_id': payload.get('workspace_id'),
                         'text': payload.get('text', ''),
                         'chunk_index': payload.get('chunk_index', 0),
                         'page_number': payload.get('page_number'),
@@ -775,6 +800,7 @@ class VectorStore:
                     continue
                 documents.setdefault(str(doc_id), []).append({
                     'owner_id': payload.get('owner_id'),
+                    'workspace_id': payload.get('workspace_id'),
                     'text': payload.get('text', ''),
                     'chunk_index': payload.get('chunk_index', 0),
                     'page_number': payload.get('page_number'),
@@ -825,6 +851,7 @@ class VectorStore:
                     documents[doc_id] = []
                 documents[doc_id].append({
                     'owner_id': payload.get('owner_id'),
+                    'workspace_id': payload.get('workspace_id'),
                     'text': payload.get('text', ''),
                     'chunk_index': payload.get('chunk_index', 0),
                     'page_number': payload.get('page_number'),
@@ -838,4 +865,154 @@ class VectorStore:
         for chunks in documents.values():
             chunks.sort(key=lambda c: (c.get('chunk_index') is None, c.get('chunk_index') or 0))
         return documents
+
+    def backfill_workspace_for_owner(
+        self,
+        owner_id: str,
+        workspace_id: str,
+        *,
+        dry_run: bool = False,
+        page_size: int = 250,
+    ) -> dict:
+        """
+        Safely backfill payload['workspace_id'] in two phases without mutating under a filtered cursor.
+        Never overwrites an existing conflicting non-null workspace_id.
+        Verifies final state with exact Qdrant payload counts.
+        """
+        owner_str = str(owner_id or "").strip()
+        target_ws = str(workspace_id or "").strip()
+        if not owner_str or not target_ws:
+            raise ValueError("owner_id and workspace_id are required")
+
+        client = self._get_client()
+        collection_name = self.collection_name
+        if not self._collection_exists(client, collection_name):
+            return {
+                "owner_id": owner_str,
+                "workspace_id": target_ws,
+                "dry_run": bool(dry_run),
+                "total_owner_points": 0,
+                "pending_points": 0,
+                "updated_points": 0,
+                "verified_workspace_points": 0,
+                "conflicting_points": 0,
+                "conflict": False,
+                "complete": True,
+            }
+
+        self.ensure_payload_indexes(collection_name=collection_name)
+
+        owner_filter = Filter(
+            must=[FieldCondition(key="owner_id", match=MatchValue(value=owner_str))]
+        )
+
+        # Phase A: Read-only full scroll using immutable owner_id filter so pagination cannot skip points
+        seen_ids: set[str] = set()
+        pending_ids: list[str] = []
+        conflicting_ids: list[str] = []
+        batch_limit = max(50, min(500, int(page_size or 250)))
+        offset = None
+
+        while True:
+            points, next_offset = client.scroll(
+                collection_name=collection_name,
+                scroll_filter=owner_filter,
+                limit=batch_limit,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for point in points:
+                pt_key = str(point.id)
+                if pt_key in seen_ids:
+                    continue
+                seen_ids.add(pt_key)
+                pl = point.payload or {}
+                raw_ws = pl.get("workspace_id")
+                ws_str = str(raw_ws).strip() if raw_ws is not None and str(raw_ws).strip() else None
+                if ws_str is None:
+                    pending_ids.append(point.id)
+                elif ws_str != target_ws:
+                    conflicting_ids.append(pt_key)
+            if next_offset is None:
+                break
+            offset = next_offset
+
+        total_seen = len(seen_ids)
+        if conflicting_ids:
+            verified_count = int(
+                client.count(
+                    collection_name=collection_name,
+                    count_filter=Filter(
+                        must=[
+                            FieldCondition(key="owner_id", match=MatchValue(value=owner_str)),
+                            FieldCondition(key="workspace_id", match=MatchValue(value=target_ws)),
+                        ]
+                    ),
+                    exact=True,
+                ).count
+            )
+            return {
+                "owner_id": owner_str,
+                "workspace_id": target_ws,
+                "dry_run": bool(dry_run),
+                "total_owner_points": total_seen,
+                "pending_points": len(pending_ids),
+                "updated_points": 0,
+                "verified_workspace_points": verified_count,
+                "conflicting_points": len(conflicting_ids),
+                "conflict": True,
+                "complete": False,
+            }
+
+        # Phase B: Chunked set_payload preserving existing embeddings, text, and chunk metadata
+        updated_points = 0
+        if not dry_run and pending_ids:
+            for start in range(0, len(pending_ids), batch_limit):
+                batch = pending_ids[start:start + batch_limit]
+                client.set_payload(
+                    collection_name=collection_name,
+                    payload={"workspace_id": target_ws},
+                    points=batch,
+                    wait=True,
+                )
+                updated_points += len(batch)
+
+        # Phase C: Verify actual Qdrant payload counts
+        total_owner_points = int(
+            client.count(
+                collection_name=collection_name,
+                count_filter=owner_filter,
+                exact=True,
+            ).count
+        )
+        verified_workspace_points = int(
+            client.count(
+                collection_name=collection_name,
+                count_filter=Filter(
+                    must=[
+                        FieldCondition(key="owner_id", match=MatchValue(value=owner_str)),
+                        FieldCondition(key="workspace_id", match=MatchValue(value=target_ws)),
+                    ]
+                ),
+                exact=True,
+            ).count
+        )
+        is_complete = (
+            total_owner_points == total_seen
+            and verified_workspace_points == total_owner_points
+        )
+
+        return {
+            "owner_id": owner_str,
+            "workspace_id": target_ws,
+            "dry_run": bool(dry_run),
+            "total_owner_points": total_owner_points,
+            "pending_points": len(pending_ids),
+            "updated_points": updated_points,
+            "verified_workspace_points": verified_workspace_points,
+            "conflicting_points": 0,
+            "conflict": False,
+            "complete": bool(is_complete),
+        }
 

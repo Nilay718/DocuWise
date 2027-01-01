@@ -1,54 +1,62 @@
 # DocuWise
 
-**AI-Powered Document Management, Hybrid Search, and RAG Assistant**
+**AI-Powered Personal Document Workspace, Document Studio, Hybrid Search & Grounded RAG Assistant**
 
-DocuWise lets users upload PDFs, Word files, text notes, and scanned images (in English and Hindi), organizes them into a private searchable vault, and answers questions with page-level citations.
+DocuWise helps students, researchers, professionals, freelancers, and business teams organize files into a private workspace vault, create and annotate documents directly in the browser, search across bilingual archives with hybrid retrieval, and get verifiable AI answers backed by clickable page citations.
 
-It is built as a three-tier application: a React frontend, a Node.js/Express API gateway backed by MongoDB, and a Python FastAPI service handling OCR, embeddings, hybrid retrieval, and LLM orchestration.
+It is designed around strict tenant isolation, resilient async processing, and verifiable evidence—solving the core failures of naive file-chat wrappers (ungrounded hallucinations, mixed tenant indexes, dropped background jobs, and brittle LLM error handling).
 
 ---
 
 ## Key Features
 
-- **Document Vault & Workspace:** Guided onboarding, analytics dashboard, grid/list document views, live ingestion status, previews, summarization, and bulk management.
-- **Light & Dark Themes:** Warm paper light mode and dark navy mode persisted across browser sessions.
-- **Multi-Format Parsing & Bilingual OCR:** Supports PDF, DOCX, TXT, JPEG, and PNG files (up to 50 MB) with grayscale-preserving English and Hindi (`hin+eng`) Tesseract 5 OCR and low-confidence warnings on noisy scans.
-- **Hybrid Search:** Combines keyword matching (BM25) and semantic vector search (Qdrant + FastEmbed) using Reciprocal Rank Fusion, with date, category, and file-type filters, saved searches, and owner-scoped typo tolerance.
-- **Time-Aware RAG Chat:** Answers questions over your files using clickable page citations, resolves relative date queries (*"files uploaded yesterday"*), asks for clarification when queries are ambiguous, and avoids saving broken turns if the LLM fails.
-- **User Isolation & Admin Controls:** JWT access/refresh auth, role-based access, per-owner isolation across MongoDB, disk storage, and vector indices, plus safe cascade deletion, notifications, and feedback triage.
+- **Personal Workspaces & Auth Isolation:** Every user operates inside an isolated Personal Workspace (`Workspace` + `WorkspaceMember`), protected by HS256 JWT access tokens, single-use rotated SHA-256 refresh tokens with family reuse detection, RBAC, optional webhook email verification/password reset, and server-side ownership scoping across MongoDB, storage, BullMQ, and Qdrant.
+- **Upload Validation, Deduplication & Async Ingestion:** Multi-file uploads up to 50 MB pass magic-byte, MIME/extension, and Office ZIP-bomb inspection before persistence, detect per-workspace SHA-256 duplicates, and process reliably through Redis + BullMQ workers with stage telemetry (`queued`, `extracting`, `embedding`, `indexing`, `completed`), deletion tombstones, and safe reprocessing.
+- **Multi-Format Parsing & Bilingual OCR:** Supports **PDF, DOCX, XLSX, PPTX, MD, CSV, TXT, JPG, JPEG, and PNG** with layout-aware text extraction and grayscale-preserving English + Hindi (`hin+eng`) Tesseract 5 OCR with low-confidence warnings on noisy or handwritten scans.
+- **Organization & Discovery:** Workspace-scoped **Folders (Collections)** (non-empty delete safely unfiles docs), normalized **Custom Tags**, **Saved Searches** (including Unfiled filtering), **Bulk Operations** (bulk move, bulk tag, bulk delete), `Ctrl+K` **Global Quick Search**, and storage analytics tracking active and historical revisions.
+- **Hybrid AI Search:** Combines keyword search (`BM25Okapi` via Qdrant payload scrolling in server mode) and multilingual vector similarity (`FastEmbed` + `Qdrant`) via Reciprocal Rank Fusion (`RRF`), identifier-preserving matching, deterministic evidence-aware reranking, mode/type/folder/tag filters, and typo tolerance.
+- **Document-Scoped AI Chat & Citations:** Supports full-vault or single/multi-document scoped Q&A, server-clock relative date reasoning (*"files uploaded yesterday"*), clarification chips for ambiguous entities, bounded conversation history budgets, clickable `[Source N]` page citations opening exact folio pages, automatic abstention on insufficient evidence, and prompt-injection delimiter neutralization.
+- **Persisted Summaries & Key Takeaways:** Generates and caches concise document summaries and key takeaways with multi-section sampling for long documents and automatic cache invalidation when a new Studio revision is saved.
+- **Document Studio, Revisions & PDF Annotations:** Create blank documents or edit existing `DOCX` (TipTap rich text), `MD` (GFM split live preview), `TXT`, `CSV`, and multi-sheet `XLSX` spreadsheets; track full revision history with optimistic concurrency (`expectedRevisionNumber`) and restore; annotate PDFs (highlight, area, note) and export annotated PDFs or converted formats; polish passages with an 8-action **AI Writing Assistant** (Accept/Reject preview).
+- **AI Error Resilience & Rate Limiting:** Bounded `429 Retry-After` jittered retries, empty-response guards, `502`/`503`/`504`/`429` error taxonomy across Chat, Search, Summarize, and Writing Assist, plus Redis-backed distributed API/auth/AI rate limiting.
 
 ---
 
 ## Architecture
 
-DocuWise separates user-facing API control from AI computation. Browser traffic communicates strictly with the **Express API Gateway**, while the **FastAPI AI Service** stays internal-only behind a shared `X-Internal-API-Key` header.
+DocuWise strictly separates user-facing API control from background ingestion and AI computation. Browser traffic communicates solely with the **Express API Gateway** (`:5000`); the **FastAPI AI Service** (`:8000`) stays internal-only behind constant-time `X-Internal-API-Key` validation.
 
 ```mermaid
 flowchart LR
-    Client["React + Vite<br/>(:5173)"]
-    Express["Express Gateway<br/>(:5000 · JWT & RBAC)"]
+    Client["React 18 + Vite SPA<br/>Workspace · Studio · Chat"]
+    API["Express API Gateway (:5000)<br/>JWT · CORS · Redis Rate Limits"]
+    Worker["BullMQ Ingestion Worker<br/>Retries · Tombstones"]
 
-    Mongo[("MongoDB<br/>Users, Docs, Chats")]
-    Disk[("Disk Uploads<br/>server/uploads")]
-    FastAPI["FastAPI AI Service (:8000)<br/>OCR · Chunking · Search · RAG"]
+    Mongo[("MongoDB 7<br/>Users, Workspaces, Docs, Revisions")]
+    Redis[("Redis 7<br/>Queues · Rate Limits · AI Locks")]
+    Storage[("Storage Driver<br/>Local UPLOAD_DIR or S3 / R2 / MinIO")]
 
-    Qdrant[("Qdrant + RAM BM25<br/>FastEmbed 384-d · RRF")]
-    LLM["LLM Provider<br/>Gemini 2.0 / Groq / Ollama"]
+    AI["FastAPI AI Service (:8000)<br/>OCR · Studio · Hybrid Search · RAG"]
+    Qdrant[("Qdrant v1.21.0 + Shared BM25<br/>Multilingual 384-d Aliased Vectors")]
+    LLM["LLM Provider<br/>Gemini / Groq / Ollama"]
 
-    Client -->|"REST / Multipart + JWT"| Express
-    Express -->|"Metadata & Chats"| Mongo
-    Express -->|"Save / Delete"| Disk
-    Express -->|"X-Internal-API-Key"| FastAPI
-    Disk -.->|"file_path"| FastAPI
-    FastAPI <-->|"Index & Retrieve"| Qdrant
-    FastAPI -->|"Grounded Prompts"| LLM
+    Client -->|"REST / Multipart + JWT"| API
+    API -->|"Metadata, Workspaces & Chats"| Mongo
+    API <-->|"Enqueue · Locks · RL Counters"| Redis
+    Redis -->|"Durable Jobs"| Worker
+    Worker -->|"Process / Sync"| AI
+    API -->|"X-Internal-API-Key"| AI
+    API <-->|"Persist / Stream"| Storage
+    Storage -.->|"Read Object / File"| AI
+    AI <-->|"Indexed Search & Payloads"| Qdrant
+    AI -->|"Grounded Prompts"| LLM
 ```
 
 **Core Runtime Flows:**
 
-- **Security & Scoping Boundary:** Express validates JWTs, checks document ownership in MongoDB, and passes only scoped `allowed_document_ids` to FastAPI—never exposing the AI service directly to clients.
-- **Async Ingestion & Hybrid Search:** Uploads save to `server/uploads` and create a `pending` MongoDB record first, then run asynchronously through text extraction/`hin+eng` OCR, chunking, FastEmbed vector storage in Qdrant, and RAM BM25 indexing fused with RRF at query time.
-- **Startup & Deletion Sync:** FastAPI automatically rebuilds its in-memory BM25 index from persisted Qdrant payloads on startup. Document and account deletions coordinate cleanup across MongoDB, disk uploads, Qdrant, and BM25.
+- **Strict Tenancy Boundary:** Express validates JWTs, resolves `req.workspaceContext`, enforces ownership in MongoDB, and forwards explicit `owner_id`, `workspace_id`, and `allowed_document_ids` to FastAPI (switching to indexed `owner_id` + server-side filtering above 2,000 docs).
+- **Resilient Ingestion & Multi-Replica Safety:** Uploads and Studio edits enqueue idempotent BullMQ jobs. During `/process`, FastAPI coordinates per-document Redis distributed locks (`AI_REQUIRE_DISTRIBUTED_LOCK`), checks Redis deletion tombstones, extracts text/OCR, and upserts deterministic UUIDv5 Qdrant points while pruning stale tail chunks.
+- **Hybrid Search & Grounding:** Queries run across Qdrant vectors (`paraphrase-multilingual-MiniLM-L12-v2`) and Qdrant-backed BM25 in server mode (`BM25_BACKEND=auto`), fuse via RRF, wrap retrieved text inside `<document_evidence>` boundaries, and verify every inline `[Source N]` citation before persistence.
 
 ---
 
@@ -56,20 +64,12 @@ flowchart LR
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Frontend** | React 18, Vite, Tailwind CSS 4, React Router, Axios, Lucide Icons, Recharts, `react-markdown` |
-| **Backend** | Node.js, Express, Mongoose, MongoDB, Joi, JWT, bcryptjs, Multer, Helmet, Winston |
-| **AI Service** | Python 3.10–3.12, FastAPI, Pydantic, Uvicorn, Qdrant, FastEmbed, `rank-bm25`, NumPy |
-| **OCR & Parsing** | PyMuPDF (`fitz`), `python-docx`, Tesseract 5 (`pytesseract`), Pillow |
-| **LLM Providers** | Google Gemini (`gemini-2.0-flash`), Groq, Ollama |
-
----
-
-## How Retrieval & RAG Work
-
-1. **Ingestion & OCR:** Uploaded files are validated, stored per user, and processed asynchronously. Digital PDFs, DOCX, and TXT files have their text extracted directly; images and image-heavy PDF pages run through Tesseract 5 (`hin+eng`) using contrast-preserving grayscale preprocessing so Devanagari script stays legible.
-2. **Indexing:** Cleaned text is split into overlapping page-aware chunks, embedded locally via FastEmbed (`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, 384-d ONNX by default, configurable via `EMBEDDING_MODEL`/`EMBEDDING_DIMENSIONS`), stored in versioned Qdrant collections (aliased to `QDRANT_COLLECTION`) with embedding version metadata, and indexed for BM25 keyword retrieval.
-3. **Hybrid Search:** Queries run through both BM25 (handling exact IDs, course codes, and owner-scoped spelling corrections) and Qdrant vector similarity, then fuse via Reciprocal Rank Fusion (RRF). An optional neural CrossEncoder reranker runs when installed and falls back cleanly to RRF order otherwise.
-4. **Grounded Chat:** On each turn, the backend attaches server timezone context, the user's recent upload catalog, and recent conversation history. The AI service builds a grounded prompt from retrieved chunks, enforces `[Source N]` citations, and returns structured error codes without polluting chat history if an upstream call fails.
+| **Frontend** | React 18, Vite, Tailwind CSS 4, React Router, Axios, TipTap (`@tiptap/*`), PDF.js (`pdfjs-dist`), `react-markdown`, `remark-gfm`, Lucide Icons |
+| **Backend & Worker** | Node.js (v22), Express 4, Mongoose 8, MongoDB 7, BullMQ, Redis (`ioredis`, `rate-limit-redis`), `@aws-sdk/client-s3`, Joi, JWT, Multer, Helmet, Winston |
+| **AI Service** | Python 3.12, FastAPI, Pydantic, Uvicorn, Qdrant (`v1.21.0`), FastEmbed (ONNX), `rank-bm25`, Evidence-aware reranking |
+| **Formats & OCR** | PyMuPDF (`pymupdf`), `python-docx`, `openpyxl`, `python-pptx`, Tesseract 5 (`pytesseract`, `hin+eng`), Pillow |
+| **LLM Providers** | Google Gemini (`google-genai`; configurable `GEMINI_MODEL`, default `gemini-2.0-flash`, live-verified with `gemini-3.5-flash-lite`), Groq, Ollama |
+| **Infrastructure & CI** | Docker & Docker Compose, GitHub Actions CI |
 
 ---
 
@@ -77,128 +77,34 @@ flowchart LR
 
 ```text
 docuwise/
-├── client/        # React + Vite frontend
-├── server/        # Express API gateway & Mongoose models
-├── ai-service/    # FastAPI service (OCR, Qdrant, BM25, RAG) & bundled tessdata
-├── scripts/       # Admin CLI utilities (seed-admin, password reset)
-└── tests/         # Isolated Node/Vite test suites & legacy integration scripts
+├── client/                    # React 18 + Vite SPA (lazy-routed Vault, Studio, Search, Chat, Admin)
+├── server/                    # Express API gateway, BullMQ worker, Mongoose models & CLI utilities
+│   └── src/cli/               # seedAdmin, resetAdminPassword, migrateLocalToS3, migrateIndexMultilingual, migratePersonalWorkspaces
+├── ai-service/                # FastAPI microservice (OCR, Studio builders, Qdrant/BM25 search, RAG) & tessdata/
+├── tests/                     # Isolated Node/MongoMemoryServer, Vite SSR & Redis integration suites
+├── docker-compose.yml         # 6-service stack (mongodb, redis, qdrant, ai-service, api, worker)
+└── .github/workflows/ci.yml   # GitHub Actions CI (client lint/build, Node/SSR, Python, Docker, Redis)
 ```
 
 ---
 
-## Getting Started
+## Installation & Configuration
 
 ### Prerequisites
 
-- **Node.js** 18+ (tested on v22)
-- **Python** 3.10–3.12
-- **MongoDB** 7+ (local service or Docker)
-- **Redis** 7+ (local service or Docker — required by BullMQ background ingestion)
-- **Tesseract OCR 5.x** on system `PATH` ([UB Mannheim builds for Windows](https://github.com/UB-Mannheim/tesseract/wiki))
+- **Docker Engine + Docker Compose** (recommended for full-stack execution)
+- **For local non-Docker dev:** Node.js 18+ (tested on v22), Python 3.10–3.12, MongoDB 7+, Redis 7+, and Tesseract OCR 5.x on `PATH` ([Windows builds](https://github.com/UB-Mannheim/tesseract/wiki))
 - **Gemini API key** from [Google AI Studio](https://aistudio.google.com/) (or Groq / Ollama)
 
-### Installation
+### Option A: Running with Docker Compose (Recommended)
 
-```bash
-git clone https://github.com/Nilay718/DocuWise.git
-cd DocuWise
+DocuWise runs cleanly across six services (`mongodb`, `redis`, `qdrant:v1.21.0`, `ai-service`, `api`, `worker`) sharing isolated volumes (`mongo_data`, `redis_data`, `qdrant_data`, `docuwise_uploads`, `ai_model_cache`).
 
-# Backend dependencies
-cd server && npm install
-
-# Frontend dependencies
-cd ../client && npm install
-
-# Python AI service dependencies
-cd ../ai-service
-python -m venv venv
-venv\Scripts\activate        # macOS/Linux: source venv/bin/activate
-pip install -r requirements.txt
-```
-
-### Environment Variables
-
-Copy the template files for each service and fill in your values:
-
-```bash
-cp server/.env.example server/.env
-cp ai-service/.env.example ai-service/.env
-cp client/.env.example client/.env
-```
-
-- **Production Secrets & Startup Fail-Closed Rules (`NODE_ENV=production`):**
-  - `JWT_SECRET` and `JWT_REFRESH_SECRET` must be distinct strings of at least `32` characters.
-  - `AI_SERVICE_API_KEY` must be a non-empty matching secret in both `server/.env` and `ai-service/.env` (blank values fail startup / reject requests fail-closed).
-  - `CORS_ORIGIN` must explicitly list allowed `http://` or `https://` origins (wildcard `*` or empty values fail startup).
-  - `TRUST_PROXY` defaults to `false`; set it to an explicit proxy hop count (e.g., `1`) when running behind a reverse proxy.
-  - `QUEUE_DRIVER` must be `bullmq` and `REDIS_URL` must be a valid `redis://` or `rediss://` URL (setting `QUEUE_DRIVER=inline` or omitting `REDIS_URL` fails startup).
-- **Redis & BullMQ Ingestion Configuration:** Configure `REDIS_URL`, `QUEUE_DRIVER` (`bullmq` in dev/prod; `inline` strictly for local Redis-less development/tests), `INGESTION_QUEUE_NAME` (default `docuwise-document-ingestion`), `INGESTION_WORKER_CONCURRENCY` (`2`), `INGESTION_JOB_ATTEMPTS` (`4`), `INGESTION_BACKOFF_MS` (`5000`), and `INGESTION_LOCK_DURATION_MS` (`180000`).
-  - Transient network, timeout, and `5xx`/`429` AI errors retry with exponential backoff (`5s` base) while preserving `processing` status; deterministic `4xx` / validation errors fail immediately via `UnrecoverableError`. Documents transition to `failed` only on terminal errors or after final retry exhaustion.
-- **Document Storage (`STORAGE_DRIVER=local | s3`):** Defaults to `local` (`UPLOAD_DIR`) so local dev works out of the box. Setting `STORAGE_DRIVER=s3` supports AWS S3, Cloudflare R2, and MinIO (`S3_BUCKET`, `S3_REGION`, optional `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE`, `S3_KEY_PREFIX`). Uploaded files always pass magic-byte, MIME/extension, and DOCX ZIP-bomb checks before S3 persistence, and FastAPI enforces `MAX_FILE_SIZE`, revalidates signatures, and deletes temporary files in `finally`.
-- **Shared Upload Storage (`UPLOAD_DIR` for local mode):** When `STORAGE_DRIVER=local` (or serving legacy un-migrated local documents), Express API, the ingestion worker process, and `ai-service` enforce strict `realpath` containment inside `UPLOAD_DIR` and must share access to the same directory.
-- **Email Delivery (`EMAIL_PROVIDER`):** Only `none` (default dev/test; delivery skipped without logging tokens) and `webhook` (`EMAIL_WEBHOOK_URL`, optional `EMAIL_WEBHOOK_TOKEN`, `EMAIL_FROM`, `APP_BASE_URL`) are supported. Direct `smtp` is explicitly rejected because no SMTP client library is bundled. Enabling `REQUIRE_EMAIL_VERIFICATION=true` in production requires `EMAIL_PROVIDER=webhook`.
-- **LLM Keys:** Add `GEMINI_API_KEY` (or switch `AI_PROVIDER` to `groq` / `ollama`) in `ai-service/.env`.
-- Root [.env.example](.env.example) provides a combined reference across services.
-
-### Production Migration Warnings
-
-- **Existing Refresh Sessions Invalidated:** Refresh tokens are now stored as single-use rotated SHA-256 hashes in MongoDB. Pre-existing stateless refresh tokens issued before this upgrade cannot refresh and require users to sign in again.
-- **Notification Index Migration:** Before creating the partial unique `uniq_recipient_eventKey_string` index on an existing database, deduplicate only historical records whose `eventKey` is a non-null string (`{ eventKey: { $type: 'string' } }`) — keeping one document per `(recipient, eventKey)` pair while **preserving all `eventKey: null` and non-string notifications** — then drop the legacy index:
-  ```javascript
-  // Verify duplicates strictly within string eventKeys (never match eventKey: null)
-  db.notifications.aggregate([
-    { $match: { eventKey: { $type: 'string' } } },
-    { $group: { _id: { recipient: '$recipient', eventKey: '$eventKey' }, ids: { $push: '$_id' }, count: { $sum: 1 } } },
-    { $match: { count: { $gt: 1 } } }
-  ]);
-  // After removing only redundant string-key duplicates (keeping ids[0] per group):
-  db.notifications.dropIndex("recipient_1_eventKey_1");
-  ```
-
-- **Previously Stuck Documents Recovery:** Any documents left in `uploaded` or `processing` from an earlier crash or pre-BullMQ deployment are not auto-requeued silently; re-enqueue them from the **Reprocess** button in the UI or via `POST /api/documents/:id/reprocess`.
-- **Local-to-S3 Document Migration:** Existing `local` documents continue working alongside new `s3` documents without forced downtime. To migrate historical local uploads to S3/R2/MinIO safely, run `node scripts/migrate-local-to-s3.js --dry-run` first, then execute `node scripts/migrate-local-to-s3.js` (add `--delete-local` only after verifying objects in S3). Re-running the script is idempotent and adopts any already-uploaded matching S3 objects.
-- **Multilingual Re-Indexing & Blue/Green Qdrant Alias Migration:** When upgrading `EMBEDDING_MODEL` (e.g., from `BAAI/bge-small-en-v1.5` to `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`), DocuWise isolates embeddings inside versioned collections (`<QDRANT_COLLECTION>__<model>_<dims>`) and blocks mixing incompatible vectors in one collection—even when both are 384 dimensions. Run:
-  ```bash
-  # 1. Preview pending documents to re-index into the versioned green collection
-  node scripts/migrate-index-multilingual.js --dry-run
-
-  # 2. Execute resumable BullMQ background re-indexing (keeps active blue collection online until verified)
-  node scripts/migrate-index-multilingual.js            # add --drop-legacy if replacing an un-aliased legacy concrete collection
-
-  # 3. Retry only failed items after resolving per-document errors:
-  node scripts/migrate-index-multilingual.js --retry-failed
-  ```
-  The active `QDRANT_COLLECTION` alias stays on the blue collection until all documents succeed and target point counts are verified; partial/failed runs preserve live search & RAG and resume idempotently without re-processing completed documents.
-- **Configurable OCR Languages (`OCR_LANGUAGES`):** Defaults to `hin+eng`. FastAPI validates requested Tesseract language packs on startup (`OCR_VALIDATE_ON_STARTUP=true`) against bundled `ai-service/tessdata/` / system `TESSDATA_PREFIX` and fails startup clearly if a requested `.traineddata` pack is unavailable.
-- **Qdrant Server Deployment, Authentication & Snapshots (`APP_ENV=production`):**
-  - Production (`APP_ENV=production`) fails closed unless `QDRANT_MODE=server`, `QDRANT_URL` is a valid HTTP(S) URL, and `QDRANT_API_KEY` is non-empty. Set `QDRANT_TIMEOUT` (default `15`s) and optional `QDRANT_PREFER_GRPC`.
-  - When `QDRANT_MODE=server`, `ensure_collection()` enforces `keyword` payload indexes on `owner_id` and `document_id`, chunk IDs are deterministic UUIDv5 keys (`document_id:chunk_index`) with stale-chunk pruning on reprocess, and BM25 reads live scoped chunks directly from Qdrant (`BM25_BACKEND=auto`), removing single-worker RAM split-brain so `uvicorn` can run with multiple workers.
-  - **Backup & Snapshot Restoration (Qdrant Server HTTP API):**
-    ```bash
-    # Start pinned Qdrant Server (v1.21.0) with API key auth
-    docker run -d --name docuwise-qdrant -p 6333:6333 -p 6334:6334 ^
-      -e QDRANT__SERVICE__API_KEY=your-strong-qdrant-api-key ^
-      -v qdrant_storage:/qdrant/storage qdrant/qdrant:v1.21.0
-
-    # Create a point-in-time collection snapshot
-    curl -X POST "http://localhost:6333/collections/docuwise_chunks/snapshots" ^
-      -H "api-key: your-strong-qdrant-api-key"
-
-    # Restore from a snapshot file onto a Qdrant Server instance
-    curl -X POST "http://localhost:6333/collections/docuwise_chunks/snapshots/upload" ^
-      -H "api-key: your-strong-qdrant-api-key" ^
-      -F "snapshot=@./docuwise_chunks.snapshot"
-    ```
-
-### Running with Docker Compose
-
-DocuWise ships production-oriented container definitions ([server/Dockerfile](server/Dockerfile), [ai-service/Dockerfile](ai-service/Dockerfile), [docker-compose.yml](docker-compose.yml)) that run the Express API (`api`), standalone BullMQ worker (`worker`), FastAPI AI service (`ai-service`), MongoDB (`mongo:7`), Redis (`redis:7-alpine`), and authenticated Qdrant Server (pinned to `qdrant/qdrant:v1.21.0`) on an isolated bridge network (`docuwise-net`).
-
-1. **Create your Docker environment file** (never commit `.env.docker`):
+1. **Create `.env.docker` from the template** (never commit secrets):
 
    ```bash
    cp .env.docker.example .env.docker
-   # Replace JWT_SECRET, JWT_REFRESH_SECRET, AI_SERVICE_API_KEY, QDRANT_API_KEY, and GEMINI_API_KEY
+   # Set strong secrets for: JWT_SECRET, JWT_REFRESH_SECRET, AI_SERVICE_API_KEY, QDRANT_API_KEY, and GEMINI_API_KEY
    ```
 
 2. **Build and start the stack:**
@@ -208,158 +114,135 @@ DocuWise ships production-oriented container definitions ([server/Dockerfile](se
    docker compose --env-file .env.docker up -d
    ```
 
-3. **Monitor status, health checks, and logs:**
+3. **Verify health & logs:**
 
    ```bash
    docker compose --env-file .env.docker ps
-   docker compose --env-file .env.docker logs -f api worker ai-service
    curl http://localhost:5000/api/health
+   docker compose --env-file .env.docker logs -f api worker ai-service
    ```
 
-4. **Graceful shutdown and persistence:**
+4. **Serve the frontend (`client/` is static, not containerized):**
 
    ```bash
-   # Graceful SIGTERM stop (drains HTTP requests & BullMQ worker locks, preserves volumes)
+   # Development mode (proxies /api to http://localhost:5000 automatically)
+   npm --prefix client install
+   npm --prefix client run dev
+
+   # Production static bundle (outputs to client/dist/)
+   # Set VITE_API_URL in client/.env (e.g., https://api.example.com/api or /api behind a reverse proxy)
+   npm --prefix client run build
+   ```
+
+   Ensure `CORS_ORIGIN` in `.env.docker` includes the exact frontend origin (e.g. `http://localhost:5173`), and configure static hosts with SPA fallback (`try_files $uri /index.html;`).
+
+5. **Graceful stop (preserves volumes):**
+
+   ```bash
    docker compose --env-file .env.docker down
    ```
 
-- **Networking & Service Addresses:** Inside Compose, Express/Worker reach MongoDB at `mongodb://mongodb:27017/docuwise`, Redis at `redis://redis:6379`, and FastAPI at `http://ai-service:8000`; FastAPI connects to Qdrant Server (`v1.21.0`) at `http://qdrant:6333` using `QDRANT_API_KEY`. Only `api` exposes port `${API_PORT:-5000}` on the host by default.
-- **Graceful shutdown and persistence:** Data survives container restarts across five named volumes: `mongo_data`, `redis_data` (with AOF enabled), `qdrant_data`, `docuwise_uploads` (shared at `/app/uploads` across `api`, `worker`, and `ai-service` under UID/GID `10001`), and `ai_model_cache` (FastEmbed ONNX cache). Add `--volumes` only if you want to wipe persistent data (`docker compose down -v`).
-
-#### Distributed Rate Limiting & Failure Policies
-
-Express uses `express-rate-limit` backed by a shared Redis store (`rate-limit-redis` + single non-blocking `ioredis` client with `enableOfflineQueue: false`) when `RATE_LIMIT_STORE=redis` or `auto` with Redis enabled (`NODE_ENV=production` fails closed if `RATE_LIMIT_STORE=memory`, `REDIS_URL` is missing, or auth/AI policies are weakened):
-
-- **Shared Replicas & Distinct Prefixes:** All `api` instances share counters via `${RATE_LIMIT_REDIS_PREFIX:-docuwise:rl:}{general,auth,ai}:`. `generalLimiter` and `authLimiter` key by `req.ip` governed strictly by `TRUST_PROXY` (`false` ignores spoofed `X-Forwarded-For`; set `1` when behind a single trusted reverse proxy). `aiLimiter` (uploads, search, summarize, reprocess, RAG chat) keys by authenticated user ID with client-IP fallback.
-- **Per-Limiter Redis Failure Policy:**
-  - `generalLimiter` (`RATE_LIMIT_GENERAL_FAILURE_POLICY=fail-open` default): Logs a throttled error and allows non-auth API/health traffic so transient Redis outages do not fail container health checks.
-  - `authLimiter` & `aiLimiter` (`fail-closed` default): Fail fast and return HTTP `503` (`RATE_LIMIT_UNAVAILABLE` with `Retry-After`) during Redis outages so authentication and AI endpoints never silently become unrestricted. Both recover automatically when Redis reconnects.
-
-#### Connecting & Deploying the Frontend
-
-The React frontend is intentionally not containerized and is built into static assets using Vite:
-
-- **Production Build Output:** Run `npm --prefix client run build` to generate the static bundle under `client/dist/` (HTML, JS/CSS bundles, and assets).
-- **Static Hosting Requirements:** Serve `client/dist/` from any static host or reverse proxy (Nginx, Caddy, Cloudflare Pages, Netlify, Vercel, or S3 + CloudFront) configured with SPA history fallback (`try_files $uri /index.html;` or equivalent rewrite) so client-side routes (`/login`, `/documents`, `/chat`, `/search`, `/admin/*`) resolve on refresh.
-- **API Base URL (`VITE_API_URL`):** Vite bakes `VITE_API_URL` into the bundle at build time (via `client/.env` or build environment variables):
-  - For separate static-host deployment, set `VITE_API_URL` to the public URL of the Express API (for example, `https://api.example.com/api` or `http://localhost:5000/api` when testing locally against the Dockerized API).
-  - When a reverse proxy serves both `client/dist/` and proxies `/api` on the same domain to the `api` container (`:5000`), `VITE_API_URL` can be `/api` (or omitted, defaulting to `/api` in `axiosClient.js`).
-- **Dockerized API CORS & Proxy Alignment:** Ensure `CORS_ORIGIN` in `.env.docker` explicitly includes the exact scheme/host/port where users load the frontend (for example `http://localhost:5173` for `vite dev` / `vite preview`, or `https://app.example.com`), and set `TRUST_PROXY` to the proxy hop count (e.g., `1`) when TLS terminates in front of the `api` container.
-
-### Running Locally
-
-Start MongoDB and Redis first (e.g., via Docker), then launch the AI service, Express API, standalone BullMQ worker, and React frontend in separate terminals:
+### Option B: Local Development Setup
 
 ```bash
-# Infrastructure
-docker run -d --name docuwise-mongo -p 27017:27017 mongo:7
-docker run -d --name docuwise-redis -p 6379:6379 redis:7-alpine
+git clone https://github.com/Nilay718/DocuWise.git
+cd DocuWise
 
-# 1. AI Service (:8000) — keep single worker when QDRANT_MODE=local
-cd ai-service
-venv\Scripts\activate
-uvicorn main:app --port 8000
+cd server && npm install
+cd ../client && npm install
+cd ../ai-service
+python -m venv venv
+venv\Scripts\activate        # macOS/Linux: source venv/bin/activate
+pip install -r requirements.txt
 
-# 2. Express API Gateway (:5000) — HTTP producer only (runs no worker)
-cd server
-npm run dev                  # or: npm run dev:mem for in-memory MongoDB
-
-# 3. Document Ingestion Worker (separate Node.js process consuming BullMQ jobs)
-cd server
-npm run worker               # or: npm run dev:worker for auto-reload
-
-# 4. React Frontend (:5173)
-cd client
-npm run dev
+cp ../server/.env.example ../server/.env
+cp .env.example .env
+cp ../client/.env.example ../client/.env
 ```
 
-#### OCR Language Data
-
-English (`eng.traineddata`) and Hindi (`hin.traineddata`) Tesseract models are bundled in `ai-service/tessdata/` and loaded automatically. Both files come unmodified from [tesseract-ocr/tessdata](https://github.com/tesseract-ocr/tessdata) under the Apache License 2.0 ([ai-service/tessdata/LICENSE](ai-service/tessdata/LICENSE)). Additional languages can be enabled by placing their `.traineddata` files in `ai-service/tessdata/`.
-
-#### Admin CLI Helpers
-
-With `SEED_ADMIN_EMAIL` and `SEED_ADMIN_PASSWORD` configured in `server/.env`:
+Start MongoDB & Redis, then run each service in its own terminal:
 
 ```bash
-node scripts/seed-admin.js
-# or to reset an existing admin password:
-npm --prefix server run reset-admin-password
+# Terminal 1: FastAPI AI Service (:8000, single worker in QDRANT_MODE=local)
+cd ai-service && uvicorn main:app --port 8000
+
+# Terminal 2: Express API Gateway (:5000)
+cd server && npm run dev
+
+# Terminal 3: BullMQ Document Ingestion Worker
+cd server && npm run worker
+
+# Terminal 4: React + Vite Frontend (:5173)
+cd client && npm run dev
 ```
+
+### Key Configuration & Security Rules
+
+- **Production Fail-Closed Rules (`NODE_ENV=production` / `APP_ENV=production`):**
+  - Distinct 32+ char `JWT_SECRET` & `JWT_REFRESH_SECRET`; matching non-placeholder `AI_SERVICE_API_KEY`; explicit non-wildcard `CORS_ORIGIN` / `CORS_ORIGINS`.
+  - `QUEUE_DRIVER=bullmq`, `RATE_LIMIT_STORE=redis`, valid `REDIS_URL`, `QDRANT_MODE=server`, and non-empty `QDRANT_API_KEY`.
+  - `RATE_LIMIT_MAX` defaults to `1000` (15m general API window), while stricter limits guard auth (`AUTH_RATE_LIMIT_MAX=20`, fail-closed on Redis outage) and AI/upload endpoints (`AI_RATE_LIMIT_MAX=30`, fail-closed).
+- **Document Storage (`STORAGE_DRIVER=local | s3`):** Defaults to `local` (`UPLOAD_DIR`). Supports AWS S3, Cloudflare R2, and MinIO (`S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE`, `S3_KEY_PREFIX`, `S3_TIMEOUT_MS` / `S3_TIMEOUT`).
+- **Admin CLI & Migrations** (with `server/.env` or inside the `api` container):
+  ```bash
+  npm --prefix server run seed-admin
+  npm --prefix server run reset-admin-password
+  npm --prefix server run migrate:workspaces -- --dry-run
+  npm --prefix server run migrate:local-to-s3 -- --dry-run
+  npm --prefix server run migrate:multilingual -- --dry-run
+  ```
+- **OCR Language Data (`OCR_LANGUAGES=hin+eng`):** English and Hindi Tesseract 5 models are bundled under `ai-service/tessdata/` ([Apache 2.0 LICENSE](ai-service/tessdata/LICENSE)) and validated on startup (`OCR_VALIDATE_ON_STARTUP=true`).
 
 ---
 
-## Testing & Verification
+## Testing & CI Coverage
 
-### Frontend Checks
+The repository contains **45 Node `.mjs` test files** in `tests/` and **21 Python `test_*.py` files** in `ai-service/`. GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs:
+
+- **`client-check`**: ESLint (`npm --prefix client run lint`) + production Vite build (`npm --prefix client run build`).
+- **`node-tests`**: **33** isolated Node.js, `MongoMemoryServer`, and Vite SSR test suites covering Batches 0–5, stabilization fixes, auth/RBAC, rate-limit logic, deletion cascades, BullMQ queues/workers, S3/reindexing logic, and UI rendering.
+- **`redis-tests`**: **1** live Redis 7 distributed rate-limit integration suite (`tests/p1_batch3_live_redis_rate_limit_test.mjs`).
+- **`python-tests`**: **20** Python AI suites (`19` on default `hin+eng` + multilingual FastEmbed config + `1` BGE-small backward-compatibility run of `ai-service/test_search_regression.py`).
+- **`docker-build`**: `docker compose --env-file .env.docker.example config -q` + image builds for `api`, `worker`, and `ai-service`.
+
+Run checks locally:
 
 ```bash
 npm --prefix client run lint
 npm --prefix client run build
+docker compose --env-file .env.docker.example config -q
+node tests/stabilization_fixes_test.mjs
+cd ai-service && python test_stabilization_fixes.py
 ```
 
-### Automated Test Suites (Isolated / In-Memory)
+---
 
-The repo includes 24 isolated automated suites covering backend APIs (`MongoMemoryServer`), FastAPI/Qdrant retrieval (`httpx` ASGI + temp Qdrant), and frontend SSR/UI flows using synthetic fixtures and mocked LLM calls:
+## Live Demonstration Walkthrough (5–7 Minutes)
 
-<details>
-<summary>View all 24 isolated test commands</summary>
+> **Tip when using Gemini Free Tier (~15 RPM):** Space consecutive AI actions (Summarize, AI Writing Assist, Chat turns) by 2–3 seconds to avoid upstream quota `429` bursts.
 
-```bash
-# Node backend (from repo root)
-node tests/auth_session_security_test.mjs
-node tests/cross_user_isolation_test.mjs
-node tests/document_deletion_cascade_test.mjs
-node tests/document_processing_failure_test.mjs
-node tests/node_chat_time_and_errors_test.mjs
-node tests/chat_catalog_discovery_test.mjs
-node tests/node_search_filters_test.mjs
-node tests/search_fixes_regression.mjs
-node tests/admin_rbac_feedback_test.mjs
-node tests/admin_user_deletion_test.mjs
-node tests/client_transport_resilience_test.mjs
-node tests/phase2a_fixes_regression.mjs
-
-# Vite SSR / UI flows (from repo root)
-node tests/chat_page_ui_test.mjs
-node tests/core_ui_flows_test.mjs
-node tests/search_page_ui_test.mjs
-node tests/admin_user_deletion_frontend_test.mjs
-
-# Python AI service (from ai-service/ with venv active)
-python test_internal_auth_validation.py
-python test_document_deletion_regression.py
-python test_extraction_chunking_unit.py
-python test_rag_regression.py
-python test_search_regression.py
-python test_user_cleanup_regression.py
-python test_startup_bm25_rebuild.py
-python test_phase2a_regression.py
-```
-
-</details>
-
-> **Note:** Legacy scripts inside `tests/` (such as `integration_test.mjs`, `reprocess_test.mjs`, and `*_regression.mjs`) connect directly to `localhost:5000` / local MongoDB and mutate live data—only run those against a disposable dev database. `ai-service/test_ocr_regression.py` calls a live LLM and expects a local `ai-service/test_fixtures/handwritten_declaration.jpeg` sample.
->
-> **Live E2E & Staging Status:** Local full-stack browser end-to-end flows (six-service Docker Compose stack + live Vite frontend + MongoDB + Redis/BullMQ + Qdrant + OCR + live Gemini API chat/citations) and automated isolated suites are verified; external cloud staging integrations (live AWS S3, Cloudflare R2, and production email webhooks) remain unverified pending cloud credentials.
+1. **Auth & Workspace Vault (`/register` -> `/documents`):** Sign in or create an account; open **Documents** and show folder creation, custom tags, and live ingestion status (`Pending` -> `Processed`) after uploading a multi-format file or scanned Hindi/English document.
+2. **Global Quick Search & Hybrid Search (`Ctrl+K` -> `/search`):** Press `Ctrl+K` to jump to a document, then open **Search** to run a `Hybrid` query with `Folder` / `Tag` / `File Type` filters and show highlighted excerpts + in-place Preview modal.
+3. **Persisted Summary (`/documents/:id`):** Click **Generate summary** to display the grounded summary + key takeaways; refresh the browser to show persistence across reloads.
+4. **Document Studio & PDF Annotations (`/studio/new` & `/documents/:id/edit`):**
+   - Create a Markdown or DOCX document in a chosen folder, demonstrate live Markdown GFM table preview, highlight text to run **AI Writing Assistant (`Fix Grammar`)** -> Accept -> Save Revision (`v2`), and inspect **Revision History & Restore**.
+   - Open an uploaded PDF in Studio (`Annotate`) to add a Highlight/Note annotation and export the **Annotated PDF**.
+5. **Grounded AI Chat, Citation Navigation & Abstention (`/chat`):**
+   - Start a scoped or vault-wide session, ask a factual question, click the `[Source N]` citation card to jump straight to `?page=N` with the blue Citation Banner, ask a follow-up question, and finish with an out-of-scope question demonstrating `Insufficient Evidence` abstention with zero citations.
 
 ---
 
 ## Known Limitations
 
-- **Direct SMTP Email Not Bundled:** Password reset and email verification support `EMAIL_PROVIDER=webhook` or `none`; direct SMTP requires adding an SMTP transport package and credentials.
-- **Redis Test Mode Default:** Isolated unit/integration runs (`NODE_ENV=test` with `RATE_LIMIT_STORE=auto`) use `MemoryStore` unless `RATE_LIMIT_STORE=redis` is explicitly set, keeping CI Redis-free while production requires Redis.
-- **Local Disk Mode Requires Shared `UPLOAD_DIR`:** While `STORAGE_DRIVER=s3` removes cross-service disk sharing for new/migrated documents via AWS S3, Cloudflare R2, or MinIO, running with `STORAGE_DRIVER=local` (or serving un-migrated legacy local documents) still requires Express API, worker, and FastAPI to share the `UPLOAD_DIR` path.
-- **Single-Worker Embedded Qdrant (Default Local Dev):** When `QDRANT_MODE=local`, embedded Qdrant locks `./qdrant_data` and restricts Uvicorn to `workers=1`. Production deployments use `QDRANT_MODE=server` with `QDRANT_API_KEY`, payload indexes, and shared Qdrant-backed BM25 for multi-worker FastAPI scaling.
-- **2,000-Document Request Cap:** Search allowlists and chat upload catalogs are capped at 2,000 document IDs per request.
-- **No Neural CrossEncoder by Default:** `sentence-transformers` is left optional in `ai-service/requirements.txt` to keep setup lightweight; when absent, `RerankerService` uses a deterministic evidence-aware fallback reranker over upstream RRF candidates rather than neural cross-encoding.
+- **External Cloud Integrations Unverified in Remote Staging:** Live AWS S3, Cloudflare R2, and live external email webhooks have been tested with MinIO/mocks rather than remote production cloud accounts.
+- **Direct SMTP Email Not Bundled:** Email verification and password reset support `EMAIL_PROVIDER=webhook` or `none`; direct SMTP requires adding a mail transport library.
+- **Single-Worker Embedded Qdrant (`QDRANT_MODE=local`):** Local disk mode locks `./qdrant_data` and requires single-worker Uvicorn; production deployments must use `QDRANT_MODE=server`.
+- **Optional Neural CrossEncoder:** `sentence-transformers` is optional in `ai-service/requirements.txt` to keep Docker images lean; when omitted, `RerankerService` uses deterministic evidence-aware reranking over RRF results.
+- **Future Scope (Beyond Batches 0–5):** Shared Team Workspaces / member invitations (`owner`/`editor`/`viewer` collaboration UI), usage billing/quotas, and SSE token streaming for chat responses remain planned post-V1 work.
 
 ---
 
 ## License & Credits
 
-- **Project Code:** Published without an open-source license grant yet (all rights reserved pending team agreement).
-- **Bundled Tesseract Models:** `eng.traineddata` and `hin.traineddata` are redistributed under the Apache License 2.0 ([ai-service/tessdata/LICENSE](ai-service/tessdata/LICENSE)).
-
-Maintained as a portfolio project by **Nilay Ranjan** ([github.com/Nilay718/DocuWise](https://github.com/Nilay718/DocuWise)).
-
+- **Project Code:** Portfolio & academic major project by **Nilay Ranjan** ([github.com/Nilay718/DocuWise](https://github.com/Nilay718/DocuWise)); no open-source license is granted at this time.
+- **Bundled Tesseract Models:** `eng.traineddata` and `hin.traineddata` from [tesseract-ocr/tessdata](https://github.com/tesseract-ocr/tessdata) under the Apache License 2.0 ([ai-service/tessdata/LICENSE](ai-service/tessdata/LICENSE)).

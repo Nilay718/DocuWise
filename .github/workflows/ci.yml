@@ -104,6 +104,13 @@ jobs:
             tests/final_p0_code_hardening_test.mjs
             tests/stage_b_deployment_reliability_test.mjs
             tests/p1_batch3_redis_rate_limit_test.mjs
+            tests/batch0_personal_workspace_test.mjs
+            tests/batch1_features_test.mjs
+            tests/batch2_features_test.mjs
+            tests/batch3_features_test.mjs
+            tests/batch4_studio_test.mjs
+            tests/batch5_ai_polish_test.mjs
+            tests/stabilization_fixes_test.mjs
             tests/core_ui_flows_test.mjs
             tests/chat_page_ui_test.mjs
             tests/search_page_ui_test.mjs
@@ -172,6 +179,12 @@ jobs:
             ai-service/test_startup_bm25_rebuild.py
             ai-service/test_rag_regression.py
             ai-service/test_rag_accuracy_integrity.py
+            ai-service/test_batch0_workspace_isolation.py
+            ai-service/test_batch1_summarize.py
+            ai-service/test_batch3_formats_and_stages.py
+            ai-service/test_batch4_studio.py
+            ai-service/test_batch5_ai_polish.py
+            ai-service/test_stabilization_fixes.py
           )
           for suite in "${suites[@]}"; do
             echo "=== RUNNING ${suite} ==="

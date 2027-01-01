@@ -150,7 +150,7 @@ export const createRateLimiters = (options = {}) => {
   const generalLimiter = buildLimiter({
     name: 'general',
     windowMs: rateLimitConfig.windowMs || 15 * 60 * 1000,
-    max: rateLimitConfig.max || 100,
+    max: rateLimitConfig.max || 1000,
     message: 'Too many requests from this IP, please try again after 15 minutes',
     unavailableMessage: 'Rate-limiting service is temporarily unavailable. Please try again shortly.',
     keyGenerator: (req) => getClientIp(req),

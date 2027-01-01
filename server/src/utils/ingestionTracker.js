@@ -7,6 +7,8 @@ class IngestionTracker {
   constructor() {
     this._activeByOwner = new Map(); // ownerId -> Set<Promise>
     this._activeDocuments = new Set(); // documentIds currently running in-process
+    this._deletedDocuments = new Set(); // documentIds deleted during inline processing
+    this._docIdleWaiters = new Map(); // documentId -> Array<(ok: boolean) => void>
     this._blockedOwners = new Set(); // ownerIds being deleted or already deleted
     this._idleWaiters = new Map();   // ownerId -> Array<() => void>
   }
@@ -14,7 +16,7 @@ class IngestionTracker {
   tryBeginDocument(documentId) {
     if (!documentId) return false;
     const key = String(documentId);
-    if (this._activeDocuments.has(key)) {
+    if (this._deletedDocuments.has(key) || this._activeDocuments.has(key)) {
       return false;
     }
     this._activeDocuments.add(key);
@@ -23,7 +25,56 @@ class IngestionTracker {
 
   finishDocument(documentId) {
     if (!documentId) return;
-    this._activeDocuments.delete(String(documentId));
+    const key = String(documentId);
+    this._activeDocuments.delete(key);
+    const waiters = this._docIdleWaiters.get(key);
+    if (waiters) {
+      this._docIdleWaiters.delete(key);
+      waiters.forEach((resolve) => resolve(true));
+    }
+  }
+
+  markDocumentDeleted(documentId) {
+    if (!documentId) return;
+    this._deletedDocuments.add(String(documentId));
+  }
+
+  clearDocumentDeleted(documentId) {
+    if (!documentId) return;
+    this._deletedDocuments.delete(String(documentId));
+  }
+
+  isDocumentDeleted(documentId) {
+    if (!documentId) return false;
+    return this._deletedDocuments.has(String(documentId));
+  }
+
+  async waitForDocumentIdle(documentId, timeoutMs = 15000) {
+    const key = String(documentId || '');
+    if (!key || !this._activeDocuments.has(key)) {
+      return true;
+    }
+    return await new Promise((resolve) => {
+      const waiters = this._docIdleWaiters.get(key) || [];
+      let settled = false;
+      const onDone = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => {
+        const list = this._docIdleWaiters.get(key);
+        if (list) {
+          const filtered = list.filter((w) => w !== onDone);
+          if (filtered.length > 0) this._docIdleWaiters.set(key, filtered);
+          else this._docIdleWaiters.delete(key);
+        }
+        onDone(false);
+      }, timeoutMs);
+      waiters.push(onDone);
+      this._docIdleWaiters.set(key, waiters);
+    });
   }
 
   isDocumentActive(documentId) {

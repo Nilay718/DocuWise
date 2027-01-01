@@ -3,6 +3,7 @@ import api from './axiosClient';
 export const createSession = (data) => api.post('/chat/sessions', data);
 export const getSessions = () => api.get('/chat/sessions');
 export const getSession = (id) => api.get(`/chat/sessions/${id}`);
+export const updateSession = (id, data) => api.patch(`/chat/sessions/${id}`, data);
 export const deleteSession = (id) => api.delete(`/chat/sessions/${id}`);
 const buildBrowserTimeContext = () => {
   try {

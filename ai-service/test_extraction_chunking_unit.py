@@ -100,7 +100,7 @@ def test_text_extractor_and_chunking(temp_dir: str):
 
     raised_unsupported = False
     try:
-        extractor.extract("file.xlsx", "xlsx")
+        extractor.extract("file.exe", "exe")
     except ValueError as exc:
         raised_unsupported = "Unsupported file type" in str(exc)
     assert raised_unsupported

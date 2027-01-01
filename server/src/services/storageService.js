@@ -256,6 +256,72 @@ export class StorageService {
     };
   }
 
+  async storeBuffer({
+    buffer,
+    storedFilename,
+    mimeType = 'application/octet-stream',
+    ownerId,
+    uploadDir = null,
+    prefix = null,
+  }) {
+    if (!Buffer.isBuffer(buffer)) {
+      throw new ApiError(400, 'Buffer payload is required for storage write', 'INVALID_STORAGE_PAYLOAD');
+    }
+    const safeBaseName = path.basename(String(storedFilename || '').trim());
+    if (!safeBaseName || safeBaseName === '.' || safeBaseName === '..') {
+      throw new ApiError(400, 'Invalid stored filename', 'INVALID_FILENAME');
+    }
+
+    if (this.getDriver() !== 's3') {
+      const rootDir = path.resolve(uploadDir || process.env.UPLOAD_DIR || config.upload?.dir || './uploads');
+      await fs.promises.mkdir(rootDir, { recursive: true });
+      const targetPath = path.resolve(rootDir, safeBaseName);
+      await fs.promises.writeFile(targetPath, buffer);
+      return {
+        storageProvider: 'local',
+        storageKey: null,
+        storageBucket: null,
+        filePath: targetPath,
+        storedFilename: safeBaseName,
+        fileSize: buffer.length,
+      };
+    }
+
+    const s3Cfg = this._getStorageConfig().s3 || {};
+    const targetBucket = String(s3Cfg.bucket || '').trim();
+    if (!targetBucket) {
+      throw new ApiError(500, 'S3 bucket is not configured', 'STORAGE_MISCONFIGURED');
+    }
+    const safeKey = this.buildObjectKey({
+      ownerId: (ownerId?._id || ownerId).toString(),
+      storedFilename: safeBaseName,
+      prefix,
+    });
+    const s3Client = this._getS3Client();
+
+    await withRetry(
+      async () => {
+        await s3Client.send(new PutObjectCommand({
+          Bucket: targetBucket,
+          Key: safeKey,
+          Body: buffer,
+          ContentType: mimeType || 'application/octet-stream',
+          ContentLength: buffer.length,
+        }));
+      },
+      { attempts: 2, baseDelayMs: 100, shouldRetry: isTransientS3Error }
+    );
+
+    return {
+      storageProvider: 's3',
+      storageKey: safeKey,
+      storageBucket: targetBucket,
+      filePath: null,
+      storedFilename: safeBaseName,
+      fileSize: buffer.length,
+    };
+  }
+
   async getDocumentStream(doc, { uploadDir = null } = {}) {
     const provider = this.resolveDocumentProvider(doc);
     if (provider === 's3') {
@@ -341,6 +407,48 @@ export class StorageService {
 
     const localRes = await deleteUploadedFile(doc, uploadDir, { baseDelayMs: retryBaseDelayMs });
     return { ...localRes, provider: 'local' };
+  }
+
+  collectAllStoredDescriptors(doc, revisions = []) {
+    const descriptors = [];
+    const seen = new Set();
+
+    const addDescriptor = (entry) => {
+      if (!entry) return;
+      const provider = entry.storageProvider === 's3' ? 's3' : 'local';
+      const identity = provider === 's3'
+        ? (entry.storageKey ? `s3:${entry.storageBucket || ''}:${entry.storageKey}` : null)
+        : (entry.filePath || entry.storedFilename
+          ? `local:${entry.filePath || entry.storedFilename}`
+          : null);
+      if (!identity || seen.has(identity)) return;
+      seen.add(identity);
+      descriptors.push({
+        _id: doc?._id,
+        storageProvider: provider,
+        storageKey: entry.storageKey || null,
+        storageBucket: entry.storageBucket || null,
+        filePath: entry.filePath || null,
+        storedFilename: entry.storedFilename || null,
+      });
+    };
+
+    addDescriptor(doc);
+    addDescriptor(doc?.originalFile);
+    for (const rev of revisions || []) {
+      addDescriptor(rev);
+    }
+    return descriptors;
+  }
+
+  async deleteAllDocumentArtifacts(doc, revisions = [], { uploadDir = null, retryBaseDelayMs = 75 } = {}) {
+    const descriptors = this.collectAllStoredDescriptors(doc, revisions);
+    const results = [];
+    for (const desc of descriptors) {
+      const res = await this.deleteDocumentFile(desc, { uploadDir, retryBaseDelayMs });
+      results.push(res);
+    }
+    return results;
   }
 }
 

@@ -55,5 +55,13 @@ export const errorMiddleware = (err, req, res, next) => {
     logger.warn(`[${statusCode}] ${redactSensitiveLogText(message)}`, { path: req.path });
   }
 
-  res.status(statusCode).json(errorResponse(message, errorCode));
+  const payload = errorResponse(message, errorCode);
+  if (err.data !== undefined && err.data !== null) {
+    payload.data = err.data;
+  }
+  const retryAfterSec = Number(err.retryAfterSeconds);
+  if (Number.isFinite(retryAfterSec) && retryAfterSec > 0 && !res.getHeader('Retry-After')) {
+    res.setHeader('Retry-After', String(Math.ceil(retryAfterSec)));
+  }
+  res.status(statusCode).json(payload);
 };

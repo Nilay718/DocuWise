@@ -5,6 +5,7 @@ import { pathToFileURL, fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 import Document from '../models/Document.js';
+import DocumentRevision from '../models/DocumentRevision.js';
 
 export const printMigrateS3Help = () => {
   console.log('Usage: npm run migrate:local-to-s3 -- [--dry-run] [--delete-local] [--limit N] [--batch-size N] [--owner ID]');
@@ -110,6 +111,7 @@ export const migrateLocalDocumentsToS3 = async (options = {}) => {
   };
   const uploadDir = options.uploadDir || (await getFallbackConfig()).upload?.dir || path.resolve('./uploads');
   const DocumentModel = options.DocumentModel || Document;
+  const RevisionModel = options.DocumentRevisionModel || DocumentRevision;
   const { StorageService } = await import('../services/storageService.js');
   const { resolveSafeUploadFilePath } = await import('../utils/deletionHelpers.js');
   const storageService = options.storageService || new StorageService();
@@ -144,6 +146,7 @@ export const migrateLocalDocumentsToS3 = async (options = {}) => {
     adoptedExistingS3: 0,
     skippedDryRun: 0,
     localFilesDeleted: 0,
+    skippedLocalDeleteReferenced: 0,
     failed: 0,
     errors: [],
   };
@@ -236,16 +239,54 @@ export const migrateLocalDocumentsToS3 = async (options = {}) => {
         summary.migrated += 1;
 
         if (deleteLocal) {
-          try {
-            await fs.promises.unlink(safePath);
-            summary.localFilesDeleted += 1;
-          } catch (unlinkErr) {
-            if (unlinkErr?.code !== 'ENOENT') {
-              summary.errors.push({
-                documentId: docIdStr,
-                stage: 'delete_local',
-                error: unlinkErr.message,
+          let stillReferenced = false;
+          const localOrigProvider = doc.originalFile?.storageProvider;
+          const origReferencesThisLocal = Boolean(
+            doc.originalFile &&
+            (!localOrigProvider || localOrigProvider === 'local') &&
+            (
+              (doc.originalFile.filePath && path.resolve(doc.originalFile.filePath) === path.resolve(safePath)) ||
+              (doc.originalFile.storedFilename && doc.originalFile.storedFilename === doc.storedFilename)
+            )
+          );
+          if (origReferencesThisLocal) {
+            stillReferenced = true;
+          }
+
+          if (!stillReferenced && RevisionModel && typeof RevisionModel.exists === 'function') {
+            const revClauses = [];
+            if (doc.storedFilename) {
+              revClauses.push({ storedFilename: doc.storedFilename });
+            }
+            if (safePath) {
+              revClauses.push({ filePath: safePath }, { filePath: doc.filePath });
+            }
+            if (revClauses.length > 0) {
+              const revRef = await RevisionModel.exists({
+                documentId: doc._id,
+                storageProvider: { $ne: 's3' },
+                $or: revClauses,
               });
+              if (revRef) {
+                stillReferenced = true;
+              }
+            }
+          }
+
+          if (stillReferenced) {
+            summary.skippedLocalDeleteReferenced += 1;
+          } else {
+            try {
+              await fs.promises.unlink(safePath);
+              summary.localFilesDeleted += 1;
+            } catch (unlinkErr) {
+              if (unlinkErr?.code !== 'ENOENT') {
+                summary.errors.push({
+                  documentId: docIdStr,
+                  stage: 'delete_local',
+                  error: unlinkErr.message,
+                });
+              }
             }
           }
         }

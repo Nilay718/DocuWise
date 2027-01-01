@@ -1,8 +1,11 @@
 import path from 'path';
 import config from '../config/index.js';
+import Document from '../models/Document.js';
+import DocumentRevision from '../models/DocumentRevision.js';
 import documentService from './documentService.js';
 import aiServiceClient from './aiServiceClient.js';
 import notificationService from './notificationService.js';
+import workspaceService from './workspaceService.js';
 import ingestionTracker from '../utils/ingestionTracker.js';
 import logger from '../utils/logger.js';
 
@@ -113,13 +116,22 @@ export const executeDocumentIngestion = async (payload, options = {}) => {
     documentId,
     ownerId = null,
     ownerIdStr: rawOwnerIdStr = null,
+    workspaceId = null,
     recipientId = null,
     userId = null,
     role = 'user',
     fallbackTitle = 'Untitled',
     isReprocess = false,
     reprocessRunId = null,
+    revisionNumber = null,
+    revisionId = null,
+    isRevisionSync = false,
   } = payload || {};
+
+  const parsedRevisionNumber =
+    revisionNumber !== undefined && revisionNumber !== null ? Number(revisionNumber) : null;
+  const RevisionModel = options.DocumentRevisionModel || DocumentRevision;
+  const DocModel = options.DocumentModel || Document;
 
   const docIdStr = documentId ? String(documentId) : '';
   const resolvedOwnerId = userId || ownerId || recipientId || rawOwnerIdStr;
@@ -171,11 +183,43 @@ export const executeDocumentIngestion = async (payload, options = {}) => {
       return { status: 'skipped', reason: 'owner_missing', documentId: docIdStr };
     }
 
+    if (
+      parsedRevisionNumber !== null &&
+      targetDoc.currentRevisionNumber &&
+      Number(targetDoc.currentRevisionNumber) > parsedRevisionNumber
+    ) {
+      logger.info(
+        `Skipped stale revision ${parsedRevisionNumber} for doc ${docIdStr} (current=${targetDoc.currentRevisionNumber})`
+      );
+      return { status: 'skipped', reason: 'stale_revision', documentId: docIdStr };
+    }
+
     if (await shouldAbort()) {
       return { status: 'skipped', reason: 'cancelled', documentId: docIdStr };
     }
 
-    await docService.updateDocumentStatus(targetDoc._id, 'processing', 'extracting');
+    const statusUpdateExtra = {
+      processingStage: 'extracting',
+    };
+    if (isRevisionSync) {
+      statusUpdateExtra.revisionIndexingStatus = 'indexing';
+      statusUpdateExtra.revisionIndexingError = null;
+      await docService.updateDocumentStatus(
+        targetDoc._id,
+        targetDoc.status === 'failed' ? 'processing' : targetDoc.status,
+        'extracting',
+        statusUpdateExtra
+      );
+    } else {
+      await docService.updateDocumentStatus(targetDoc._id, 'processing', 'extracting', statusUpdateExtra);
+    }
+
+    if (parsedRevisionNumber !== null && !options.documentService) {
+      await RevisionModel.updateOne(
+        { documentId: targetDoc._id, revisionNumber: parsedRevisionNumber },
+        { $set: { indexingStatus: 'indexing', indexingError: null } }
+      ).catch(() => {});
+    }
 
     if (await shouldAbort()) {
       return { status: 'skipped', reason: 'cancelled', documentId: docIdStr };
@@ -184,6 +228,17 @@ export const executeDocumentIngestion = async (payload, options = {}) => {
     const docTitle = targetDoc.title || targetDoc.originalFilename || fallbackTitle;
     resolvedTitle = docTitle;
     const ownerRef = (targetDoc.owner._id || targetDoc.owner).toString();
+    let resolvedWorkspaceId = workspaceId
+      ? String(workspaceId)
+      : (targetDoc.workspace ? String(targetDoc.workspace) : null);
+    if (!resolvedWorkspaceId && options.workspaceService !== false && !options.documentService) {
+      const wsCtx = await (options.workspaceService || workspaceService)
+        .ensurePersonalWorkspace(ownerRef)
+        .catch(() => null);
+      if (wsCtx?.workspace?._id) {
+        resolvedWorkspaceId = String(wsCtx.workspace._id);
+      }
+    }
     const storageProvider = targetDoc.storageProvider === 's3' ? 's3' : 'local';
 
     const processPayload = {
@@ -192,7 +247,11 @@ export const executeDocumentIngestion = async (payload, options = {}) => {
       original_filename: targetDoc.originalFilename,
       owner_id: ownerRef,
       storage_provider: storageProvider,
+      ...(parsedRevisionNumber !== null ? { revision_number: parsedRevisionNumber } : {}),
     };
+    if (resolvedWorkspaceId) {
+      processPayload.workspace_id = resolvedWorkspaceId;
+    }
 
     if (storageProvider === 's3') {
       if (!targetDoc.storageKey) {
@@ -219,11 +278,22 @@ export const executeDocumentIngestion = async (payload, options = {}) => {
 
     if (await shouldAbort()) {
       logger.info(`Ignored ingestion result for deleting/deleted owner ${ownerIdStr} (doc ${docIdStr})`);
+      await aiClient.deleteDocument(docIdStr).catch(() => {});
       return { status: 'skipped', reason: 'cancelled_after_ai', documentId: docIdStr };
     }
 
     if (result?.success) {
-      const updatedDoc = await docService.updateDocumentStatus(targetDoc._id, 'processed', 'completed', {
+      if (parsedRevisionNumber !== null && !options.documentService) {
+        const latestDoc = await DocModel.findById(docIdStr).select('currentRevisionNumber').lean().catch(() => null);
+        if (latestDoc?.currentRevisionNumber && Number(latestDoc.currentRevisionNumber) > parsedRevisionNumber) {
+          logger.info(
+            `Ignored stale AI commit for doc ${docIdStr} revision ${parsedRevisionNumber} (current=${latestDoc.currentRevisionNumber})`
+          );
+          return { status: 'skipped', reason: 'stale_revision_after_ai', documentId: docIdStr };
+        }
+      }
+
+      const statusExtras = {
         extractedText: result.extracted_text,
         pageCount: result.page_count,
         chunkCount: result.chunk_count,
@@ -236,8 +306,37 @@ export const executeDocumentIngestion = async (payload, options = {}) => {
         indexVersion: result.index_version ?? null,
         indexedCollection: result.indexed_collection ?? null,
         processingError: null,
+        processingStage: 'completed',
         processedAt: new Date(),
-      });
+        ...(parsedRevisionNumber !== null || isRevisionSync
+          ? { revisionIndexingStatus: 'indexed', revisionIndexingError: null }
+          : {}),
+      };
+      if (isReprocess || isRevisionSync) {
+        statusExtras.summary = {
+          text: null,
+          keyPoints: [],
+          generatedAt: null,
+          model: null,
+          provider: null,
+          maxLength: null,
+        };
+      }
+      const updatedDoc = await docService.updateDocumentStatus(targetDoc._id, 'processed', 'completed', statusExtras);
+      if (parsedRevisionNumber !== null && !options.documentService) {
+        await RevisionModel.updateOne(
+          { documentId: targetDoc._id, revisionNumber: parsedRevisionNumber },
+          {
+            $set: {
+              extractedText: result.extracted_text,
+              metadata: result.metadata || {},
+              indexingStatus: 'indexed',
+              indexingError: null,
+              indexedAt: new Date(),
+            },
+          }
+        ).catch(() => {});
+      }
       logger.info(`Document ${targetDoc._id} ${isReprocess ? 'reprocessed' : 'processed'} successfully`);
 
       if (!(await shouldAbort())) {
@@ -282,9 +381,28 @@ export const executeDocumentIngestion = async (payload, options = {}) => {
     logger.error(`Document ${docIdStr} ${isReprocess ? 'reprocessing' : 'processing'} error: ${classified.message}`);
 
     if (await shouldFinalize(classified)) {
-      await docService.updateDocumentStatus(docIdStr, 'failed', 'failed', {
-        processingError: classified.message,
-      }).catch(() => {});
+      if (isRevisionSync) {
+        const latestDoc = !options.documentService
+          ? await DocModel.findById(docIdStr).select('status aiStatus currentRevisionNumber').lean().catch(() => null)
+          : null;
+        const nextStatus = latestDoc?.status && latestDoc.status !== 'failed' ? latestDoc.status : 'processed';
+        await docService.updateDocumentStatus(docIdStr, nextStatus, 'failed', {
+          revisionIndexingStatus: 'failed',
+          revisionIndexingError: classified.message,
+          processingStage: 'failed',
+        }).catch(() => {});
+        if (parsedRevisionNumber !== null && !options.documentService) {
+          await RevisionModel.updateOne(
+            { documentId: docIdStr, revisionNumber: parsedRevisionNumber },
+            { $set: { indexingStatus: 'failed', indexingError: classified.message } }
+          ).catch(() => {});
+        }
+      } else {
+        await docService.updateDocumentStatus(docIdStr, 'failed', 'failed', {
+          processingError: classified.message,
+          processingStage: 'failed',
+        }).catch(() => {});
+      }
 
       if (!(await shouldAbort())) {
         await notifService.createNotification({

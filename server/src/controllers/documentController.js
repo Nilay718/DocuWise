@@ -40,7 +40,7 @@ const streamDocumentResponse = (req, res, { doc, stream, contentLength, contentT
   stream.pipe(res);
 };
 
-const scheduleInlineIngestionJob = (payload) => {
+export const scheduleInlineIngestionJob = (payload) => {
   const docIdStr = String(payload.documentId);
   const ownerIdStr = String(payload.ownerIdStr);
 
@@ -49,6 +49,7 @@ const scheduleInlineIngestionJob = (payload) => {
       try {
         await executeDocumentIngestion(payload, {
           finalizeFailure: true,
+          isDocumentDeleted: (id) => ingestionTracker.isDocumentDeleted(id),
         });
       } catch {
         // Inline failures are already persisted and logged inside executeDocumentIngestion
@@ -59,18 +60,19 @@ const scheduleInlineIngestionJob = (payload) => {
   });
 };
 
-const enqueueOrScheduleIngestion = async (payload) => {
+export const enqueueOrScheduleIngestion = async (payload, queueOptions = {}) => {
   if (config.ingestion.queueDriver !== 'bullmq') {
     scheduleInlineIngestionJob(payload);
     return { queued: true, driver: 'inline' };
   }
 
   try {
-    const enqueueRes = await enqueueDocument(payload);
+    const enqueueRes = await enqueueDocument(payload, queueOptions);
     if (!enqueueRes.queued) {
       const cancelMsg = 'Document processing cancelled because document or account is being deleted';
       await documentService.updateDocumentStatus(payload.documentId, 'failed', 'failed', {
         processingError: cancelMsg,
+        processingStage: 'failed',
       }).catch(() => {});
       throw new ApiError(409, cancelMsg, 'INGESTION_CANCELLED');
     }
@@ -81,6 +83,7 @@ const enqueueOrScheduleIngestion = async (payload) => {
     }
     await documentService.updateDocumentStatus(payload.documentId, 'failed', 'failed', {
       processingError: 'Document processing queue is temporarily unavailable. Please retry reprocessing.',
+      processingStage: 'failed',
     }).catch(() => {});
 
     if (err instanceof ApiError && err.statusCode === 503) {
@@ -106,6 +109,25 @@ class DocumentController {
       let storedFileMeta;
       let doc;
 
+      // Deduplicate by SHA-256 inside active workspace before storing/uploading
+      if (req.file.contentHash) {
+        const existingDup = await documentService.findDuplicateByHash(req.file.contentHash, req.user._id, {
+          workspaceContext: req.workspaceContext,
+          workspaceId: req.workspaceId,
+        });
+        if (existingDup) {
+          await cleanupTempUploadFile(stagedPath);
+          return res.status(409).json({
+            success: false,
+            message: `Duplicate file: "${existingDup.title || existingDup.originalFilename}" is already in your workspace.`,
+            errorCode: 'DUPLICATE_DOCUMENT',
+            data: {
+              existingDocument: documentService.serializeDuplicateSummary(existingDup),
+            },
+          });
+        }
+      }
+
       try {
         storedFileMeta = await storageService.storeUploadedFile(req.file, req.user._id);
       } finally {
@@ -115,7 +137,10 @@ class DocumentController {
       }
 
       try {
-        doc = await documentService.createDocument(storedFileMeta, req.user._id);
+        doc = await documentService.createDocument(storedFileMeta, req.user._id, {
+          workspaceContext: req.workspaceContext,
+          workspaceId: req.workspaceId,
+        });
       } catch (createErr) {
         if (storedFileMeta?.storageProvider === 's3' && storedFileMeta?.storageKey) {
           await storageService.deleteDocumentFile({
@@ -139,11 +164,13 @@ class DocumentController {
 
       // Trigger async AI processing cleanly via BullMQ (or explicit inline fallback)
       const ownerIdStr = (doc.owner._id || doc.owner).toString();
+      const workspaceIdStr = doc.workspace ? String(doc.workspace) : (req.workspaceId ? String(req.workspaceId) : null);
       const docIdStr = doc._id.toString();
       const payload = {
         documentId: docIdStr,
         ownerId: ownerIdStr,
         ownerIdStr,
+        workspaceId: workspaceIdStr,
         recipientId: doc.owner._id || doc.owner,
         userId: req.user._id,
         role: req.user.role,
@@ -162,7 +189,10 @@ class DocumentController {
 
   async getDocuments(req, res, next) {
     try {
-      const result = await documentService.getDocuments(req.user._id, req.user.role, req.query);
+      const result = await documentService.getDocuments(req.user._id, req.user.role, req.query, {
+        workspaceContext: req.workspaceContext,
+        workspaceId: req.workspaceId,
+      });
       return res.json(success('Documents retrieved', result.documents, {
         total: result.total, page: result.page, limit: result.limit, totalPages: result.totalPages
       }));
@@ -171,21 +201,50 @@ class DocumentController {
 
   async getDocumentById(req, res, next) {
     try {
-      const doc = await documentService.getDocumentById(req.params.id, req.user._id, req.user.role);
+      const doc = await documentService.getDocumentById(req.params.id, req.user._id, req.user.role, {
+        workspaceContext: req.workspaceContext,
+        workspaceId: req.workspaceId,
+      });
       return res.json(success('Document retrieved', doc));
     } catch (error) { next(error); }
   }
 
   async updateDocument(req, res, next) {
     try {
-      const doc = await documentService.updateDocument(req.params.id, req.user._id, req.user.role, req.body);
+      const doc = await documentService.updateDocument(req.params.id, req.user._id, req.user.role, req.body, {
+        workspaceContext: req.workspaceContext,
+        workspaceId: req.workspaceId,
+      });
       return res.json(success('Document updated', doc));
+    } catch (error) { next(error); }
+  }
+
+  async bulkMoveDocuments(req, res, next) {
+    try {
+      const result = await documentService.bulkMoveDocuments(req.user._id, req.user.role, req.body, {
+        workspaceContext: req.workspaceContext,
+        workspaceId: req.workspaceId,
+      });
+      return res.json(success('Documents moved', result));
+    } catch (error) { next(error); }
+  }
+
+  async bulkTagDocuments(req, res, next) {
+    try {
+      const result = await documentService.bulkUpdateDocumentTags(req.user._id, req.user.role, req.body, {
+        workspaceContext: req.workspaceContext,
+        workspaceId: req.workspaceId,
+      });
+      return res.json(success('Document tags updated', result));
     } catch (error) { next(error); }
   }
 
   async deleteDocument(req, res, next) {
     try {
-      await documentService.deleteDocument(req.params.id, req.user._id, req.user.role);
+      await documentService.deleteDocument(req.params.id, req.user._id, req.user.role, {
+        workspaceContext: req.workspaceContext,
+        workspaceId: req.workspaceId,
+      });
       return res.json(success('Document deleted'));
     } catch (error) { next(error); }
   }
@@ -195,7 +254,8 @@ class DocumentController {
       const { doc, stream, contentLength, contentType } = await documentService.getDocumentStream(
         req.params.id,
         req.user._id,
-        req.user.role
+        req.user.role,
+        { workspaceContext: req.workspaceContext, workspaceId: req.workspaceId }
       );
       streamDocumentResponse(req, res, {
         doc,
@@ -212,7 +272,8 @@ class DocumentController {
       const { doc, stream, contentLength, contentType } = await documentService.getDocumentStream(
         req.params.id,
         req.user._id,
-        req.user.role
+        req.user.role,
+        { workspaceContext: req.workspaceContext, workspaceId: req.workspaceId }
       );
       const safeMimeTypes = {
         pdf: 'application/pdf',
@@ -220,7 +281,11 @@ class DocumentController {
         jpeg: 'image/jpeg',
         png: 'image/png',
         txt: 'text/plain; charset=utf-8',
+        md: 'text/markdown; charset=utf-8',
+        csv: 'text/csv; charset=utf-8',
         docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
       };
       streamDocumentResponse(req, res, {
         doc,
@@ -234,31 +299,58 @@ class DocumentController {
 
   async getDocumentStatus(req, res, next) {
     try {
-      const doc = await documentService.getDocumentById(req.params.id, req.user._id, req.user.role);
+      const doc = await documentService.getDocumentById(req.params.id, req.user._id, req.user.role, {
+        workspaceContext: req.workspaceContext,
+        workspaceId: req.workspaceId,
+      });
+      let processingStage = doc.processingStage || null;
+      if (doc.status === 'processing') {
+        const liveStage = await aiServiceClient.getProcessingStage(doc._id);
+        if (liveStage) processingStage = liveStage;
+      } else if (doc.status === 'processed' || doc.status === 'completed') {
+        processingStage = 'completed';
+      } else if (doc.status === 'failed') {
+        processingStage = 'failed';
+      } else if (!processingStage) {
+        processingStage = 'queued';
+      }
       return res.json(success('Status retrieved', {
         status: doc.status,
         aiStatus: doc.aiStatus,
+        processingStage,
+        retryCount: doc.retryCount || 0,
         processingError: doc.processingError,
         processedAt: doc.processedAt,
       }));
     } catch (error) { next(error); }
   }
 
+  async getDocumentSummary(req, res, next) {
+    try {
+      const result = await documentService.getDocumentSummary(req.params.id, req.user._id, req.user.role, {
+        workspaceContext: req.workspaceContext,
+        workspaceId: req.workspaceId,
+      });
+      return res.json(success(result.exists ? 'Summary retrieved' : 'No summary generated yet', result));
+    } catch (error) { next(error); }
+  }
+
   async summarizeDocument(req, res, next) {
     try {
-      const doc = await documentService.getDocumentById(req.params.id, req.user._id, req.user.role);
-      if (!doc.extractedText) {
-        return res.status(400).json({ success: false, message: 'Document has not been processed yet' });
-      }
-      const result = await aiServiceClient.summarize({
-        document_id: doc._id.toString(),
-        text: doc.extractedText,
-        max_length: req.body?.max_length || 500,
-        title: doc.metadata?.extracted_title || doc.originalFilename,
-        ocr_confidence: doc.metadata?.ocr_confidence,
-        ocr_quality_warning: doc.metadata?.ocr_quality_warning || false,
-      });
-      return res.json(success('Summary generated', result));
+      const result = await documentService.summarizeDocument(
+        req.params.id,
+        req.user._id,
+        req.user.role,
+        {
+          max_length: req.body?.max_length,
+          force: Boolean(req.body?.force),
+        },
+        {
+          workspaceContext: req.workspaceContext,
+          workspaceId: req.workspaceId,
+        }
+      );
+      return res.json(success(result.cached ? 'Cached summary retrieved' : 'Summary generated', result));
     } catch (error) { next(error); }
   }
 
@@ -267,8 +359,11 @@ class DocumentController {
     const docIdStr = String(req.params.id);
     const useBullMq = config.ingestion.queueDriver === 'bullmq';
     try {
-      // Verify ownership first
-      const existingDoc = await documentService.getDocumentById(docIdStr, req.user._id, req.user.role);
+      // Verify ownership + workspace first
+      const existingDoc = await documentService.getDocumentById(docIdStr, req.user._id, req.user.role, {
+        workspaceContext: req.workspaceContext,
+        workspaceId: req.workspaceId,
+      });
 
       if (useBullMq) {
         const jobStatus = await getDocumentJobStatus(docIdStr);
@@ -284,17 +379,23 @@ class DocumentController {
 
       const doc = await documentService.updateDocumentStatus(docIdStr, 'uploaded', 'pending', {
         processingError: null,
+        processingStage: 'queued',
+        incrementRetryCount: 1,
       });
       const reprocessRunId = Date.now();
       const recipientId = existingDoc.owner?._id || existingDoc.owner || req.user._id;
       const displayName = existingDoc.title || existingDoc.originalFilename;
       const recipientIdStr = (recipientId?._id || recipientId).toString();
+      const workspaceIdStr = existingDoc.workspace
+        ? String(existingDoc.workspace)
+        : (req.workspaceId ? String(req.workspaceId) : null);
 
       try {
         await enqueueOrScheduleIngestion({
           documentId: docIdStr,
           ownerId: recipientIdStr,
           ownerIdStr: recipientIdStr,
+          workspaceId: workspaceIdStr,
           recipientId,
           userId: req.user._id,
           role: req.user.role,
@@ -321,7 +422,10 @@ class DocumentController {
 
   async getDocumentStats(req, res, next) {
     try {
-      const stats = await documentService.getDocumentStats(req.user._id, req.user.role);
+      const stats = await documentService.getDocumentStats(req.user._id, req.user.role, {
+        workspaceContext: req.workspaceContext,
+        workspaceId: req.workspaceId,
+      });
       return res.json(success('Stats retrieved', stats));
     } catch (error) { next(error); }
   }

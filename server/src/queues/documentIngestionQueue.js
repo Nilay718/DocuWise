@@ -197,12 +197,18 @@ const normalizeJobPayload = (payload = {}) => {
     documentId: docIdStr,
     ownerId: ownerIdStr,
     ownerIdStr,
+    workspaceId: payload.workspaceId ? String(payload.workspaceId) : null,
     recipientId: payload.recipientId ? String(payload.recipientId) : ownerIdStr,
     userId: payload.userId ? String(payload.userId) : ownerIdStr,
     role: payload.role || 'user',
     fallbackTitle: payload.fallbackTitle || 'Untitled',
     isReprocess: Boolean(payload.isReprocess),
     reprocessRunId: payload.reprocessRunId ?? null,
+    revisionNumber: payload.revisionNumber !== undefined && payload.revisionNumber !== null
+      ? Number(payload.revisionNumber)
+      : null,
+    revisionId: payload.revisionId ? String(payload.revisionId) : null,
+    isRevisionSync: Boolean(payload.isRevisionSync),
   };
 };
 
@@ -244,11 +250,44 @@ export const enqueueDocument = async (payload, options = {}) => {
       : null;
 
     if (ACTIVE_JOB_STATES.has(state)) {
-      throw new ApiError(
-        409,
-        'Document is already queued or being processed',
-        'DOCUMENT_PROCESSING_IN_PROGRESS'
-      );
+      if (options.allowRevisionSupersede && normalized.revisionNumber != null) {
+        if (state !== 'active' && typeof existingJob.remove === 'function') {
+          await withRedisTimeout(existingJob.remove(), opTimeoutMs, 'Superseded job removal').catch(() => {});
+        } else {
+          const revJobId = `${jobId}-r${normalized.revisionNumber}`;
+          const existingRevJob = typeof queue.getJob === 'function'
+            ? await withRedisTimeout(queue.getJob(revJobId), opTimeoutMs, 'Revision job lookup').catch(() => null)
+            : null;
+          if (existingRevJob && typeof existingRevJob.remove === 'function') {
+            await withRedisTimeout(existingRevJob.remove(), opTimeoutMs, 'Stale revision job removal').catch(() => {});
+          }
+          const revJobOptions = {
+            ...buildDefaultJobOptions(config),
+            ...(options.jobOptions || {}),
+            delay: options.revisionDelayMs ?? 800,
+            jobId: revJobId,
+          };
+          const revJobName = normalized.isReprocess ? 'reprocess-document' : 'ingest-document';
+          const revJob = await withRedisTimeout(
+            queue.add(revJobName, normalized, revJobOptions),
+            opTimeoutMs,
+            'Revision document ingestion enqueue'
+          );
+          return {
+            queued: true,
+            jobId: revJob?.id || revJobId,
+            jobName: revJobName,
+            payload: normalized,
+            job: revJob,
+          };
+        }
+      } else {
+        throw new ApiError(
+          409,
+          'Document is already queued or being processed',
+          'DOCUMENT_PROCESSING_IN_PROGRESS'
+        );
+      }
     }
 
     if (TERMINAL_JOB_STATES.has(state) || state === null || state === 'unknown') {

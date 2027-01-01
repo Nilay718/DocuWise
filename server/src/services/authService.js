@@ -6,6 +6,7 @@ import AuthActionToken from '../models/AuthActionToken.js';
 import ApiError from '../utils/ApiError.js';
 import config from '../config/index.js';
 import emailService from './emailService.js';
+import workspaceService from './workspaceService.js';
 
 export const hashOpaqueToken = (rawToken) => (
   crypto.createHash('sha256').update(String(rawToken)).digest('hex')
@@ -149,6 +150,8 @@ class AuthService {
       email: normalizedEmail,
       passwordHash: password,
     });
+
+    await workspaceService.ensurePersonalWorkspace(user._id);
 
     // Best-effort verification token dispatch (never blocks registration or logs token)
     try {

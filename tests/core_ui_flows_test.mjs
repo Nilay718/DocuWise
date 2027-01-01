@@ -32,6 +32,7 @@ try {
     { path: '/src/pages/RegisterPage.jsx', route: '/register', expectText: 'Create' },
     { path: '/src/pages/UploadPage.jsx', route: '/upload', expectText: 'PDF' },
     { path: '/src/pages/DocumentsPage.jsx', route: '/documents', expectText: '' },
+    { path: '/src/pages/DocumentStudioPage.jsx', route: '/studio/new', expectText: 'DocuWise Writing Studio' },
     { path: '/src/pages/DocumentDetailPage.jsx', route: '/documents/6b11049cd89c9b2b70ef9981', expectText: '' },
     { path: '/src/pages/ProfilePage.jsx', route: '/profile', expectText: 'Profile' },
     { path: '/src/pages/FeedbackPage.jsx', route: '/feedback', expectText: 'Feedback' },

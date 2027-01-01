@@ -70,6 +70,7 @@ export const uploadSingle = (req, res, next) => {
       });
       req.file.verifiedFileType = verified.fileType;
       req.file.verifiedMimeType = verified.mimeType;
+      req.file.contentHash = verified.sha256;
       return next();
     } catch (validationErr) {
       await cleanupRejectedFile(req.file.path);

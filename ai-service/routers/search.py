@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from config import get_settings
 from models.schemas import SearchRequest, SearchResponse, SearchResult
+from services.ai_provider import extract_provider_error_details
 from services.embedding_service import EmbeddingService
 from services.vector_store import VectorStore
 from services.bm25_service import BM25Service
@@ -56,6 +57,18 @@ async def search(request: SearchRequest):
     settings = get_settings()
     
     try:
+        normalized_query = re.sub(r"\s+", " ", request.query).strip()
+        if not normalized_query or not re.search(r"[A-Za-z0-9\u0900-\u097F]", normalized_query):
+            search_type_val = request.search_type.value if hasattr(request.search_type, 'value') else str(request.search_type)
+            return SearchResponse(
+                success=True,
+                results=[],
+                total=0,
+                query=request.query,
+                search_type=search_type_val,
+                search_time_ms=int((time.time() - start_time) * 1000),
+            )
+
         with bm25_service.request_scope():
             results = []
             page = max(1, request.page or 1)
@@ -66,9 +79,11 @@ async def search(request: SearchRequest):
             score_threshold = settings.SEMANTIC_SCORE_THRESHOLD
 
             effective_query, _ = bm25_service.resolve_query_spelling(
-                request.query,
+                normalized_query,
                 request.allowed_document_ids,
                 owner_id=request.owner_id,
+                workspace_id=request.workspace_id,
+                workspace_strict=request.workspace_strict,
             )
 
             if request.search_type == 'keyword':
@@ -77,7 +92,9 @@ async def search(request: SearchRequest):
                     query=effective_query,
                     allowed_document_ids=request.allowed_document_ids,
                     owner_id=request.owner_id,
-                    top_k=candidate_top_k
+                    top_k=candidate_top_k,
+                    workspace_id=request.workspace_id,
+                    workspace_strict=request.workspace_strict,
                 )
                 for r in results:
                     r['relevance_score'] = r.get('score', 0)
@@ -94,7 +111,9 @@ async def search(request: SearchRequest):
                     allowed_document_ids=request.allowed_document_ids,
                     owner_id=request.owner_id,
                     top_k=fetch_k,
-                    score_threshold=score_threshold
+                    score_threshold=score_threshold,
+                    workspace_id=request.workspace_id,
+                    workspace_strict=request.workspace_strict,
                 )
                 if require_id_match:
                     results = [
@@ -111,7 +130,9 @@ async def search(request: SearchRequest):
                     query=effective_query,
                     allowed_document_ids=request.allowed_document_ids,
                     owner_id=request.owner_id,
-                    top_k=hybrid_top_k
+                    top_k=hybrid_top_k,
+                    workspace_id=request.workspace_id,
+                    workspace_strict=request.workspace_strict,
                 )
 
                 query_embedding = await asyncio.to_thread(embedding_service.generate_embedding, effective_query)
@@ -121,7 +142,9 @@ async def search(request: SearchRequest):
                     allowed_document_ids=request.allowed_document_ids,
                     owner_id=request.owner_id,
                     top_k=hybrid_top_k,
-                    score_threshold=score_threshold
+                    score_threshold=score_threshold,
+                    workspace_id=request.workspace_id,
+                    workspace_strict=request.workspace_strict,
                 )
 
                 # Prevent flooding exact-code/identifier queries with unrelated semantic tail matches
@@ -171,23 +194,39 @@ async def search(request: SearchRequest):
             ))
         
         search_type_val = request.search_type.value if hasattr(request.search_type, 'value') else str(request.search_type)
+        elapsed_ms = int((time.time() - start_time) * 1000)
+        logger.info(
+            "Search completed",
+            extra={
+                "search_type": search_type_val,
+                "result_count": len(results),
+                "returned_count": len(search_results),
+                "search_time_ms": elapsed_ms,
+                "scoped_doc_count": len(request.allowed_document_ids) if request.allowed_document_ids is not None else None,
+            },
+        )
         return SearchResponse(
             success=True,
             results=search_results,
             total=len(results),
             query=request.query,
             search_type=search_type_val,
-            search_time_ms=int((time.time() - start_time) * 1000)
+            search_time_ms=elapsed_ms
         )
     except Exception as e:
-        logger.error(f"Search failed: {e}", exc_info=True)
+        error_code, status_code, retryable, retry_after, safe_msg = extract_provider_error_details(e)
+        logger.error(f"Search failed ({error_code}): {e}", exc_info=True)
+        headers = {"Retry-After": str(int(retry_after))} if retry_after else None
         return JSONResponse(
-            status_code=500,
+            status_code=status_code if status_code in (429, 502, 503, 504) else 500,
+            headers=headers,
             content=SearchResponse(
                 success=False,
                 results=[],
                 total=0,
                 query=request.query,
-                error="Unable to complete search right now. Please try again."
+                error=safe_msg if status_code in (429, 502, 503, 504) else "Unable to complete search right now. Please try again.",
+                error_code=error_code,
+                retryable=retryable,
             ).model_dump(),
         )

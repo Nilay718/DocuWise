@@ -68,7 +68,7 @@ const CAPABILITIES = [
     actionLabel: 'Open Documents',
     title: 'Document Upload & Management',
     description:
-      'Store PDFs, Word documents, plain text files, and scanned images inside a structured, owner-isolated vault.',
+      'Store PDF, DOCX, XLSX, PPTX, MD, CSV, TXT, and scanned images inside a structured, owner-isolated vault.',
     icon: UploadCloud,
     demo: (
       <div className="mt-4 rounded-xl border border-[#1F1B16]/8 bg-[#F7F4EE]/80 dark:border-[#93C5FD]/10 dark:bg-[#0B1120]/85 p-3 space-y-2 text-[11px] font-mono pointer-events-none">
@@ -91,9 +91,9 @@ const CAPABILITIES = [
     step: '02',
     path: '/upload',
     actionLabel: 'Upload Documents',
-    title: 'PDF/DOCX Extraction & Hindi-English OCR',
+    title: 'Multi-Format Extraction & Hindi-English OCR',
     description:
-      'Automatically extracts digital text per page and routes scanned images through bilingual English and Hindi OCR with quality warnings.',
+      'Extracts structured text from PDF, DOCX, XLSX, PPTX, MD, CSV, and TXT files, and routes scanned images through bilingual English and Hindi OCR.',
     icon: FileText,
     demo: (
       <div className="mt-4 rounded-xl border border-[#1F1B16]/8 bg-[#F7F4EE]/80 dark:border-[#93C5FD]/10 dark:bg-[#0B1120]/85 p-3 space-y-1.5 text-[11px] pointer-events-none">

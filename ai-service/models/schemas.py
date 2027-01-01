@@ -26,13 +26,17 @@ class ProcessDocumentRequest(BaseModel):
     file_type: FileType
     original_filename: str = Field(..., min_length=1, max_length=300)
     owner_id: str = Field(..., min_length=1, max_length=64)
+    workspace_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
     target_collection: Optional[str] = Field(default=None, min_length=1, max_length=128)
     index_version: Optional[str] = Field(default=None, min_length=1, max_length=64)
     skip_bm25_update: bool = False
+    revision_number: Optional[int] = Field(default=None, ge=1, le=100000)
 
-    @field_validator("document_id", "owner_id")
+    @field_validator("document_id", "owner_id", "workspace_id")
     @classmethod
-    def check_ids(cls, v: str, info) -> str:
+    def check_ids(cls, v: Optional[str], info) -> Optional[str]:
+        if v is None and info.field_name == "workspace_id":
+            return None
         return _validate_safe_id(v, info.field_name)
 
     @field_validator("target_collection", "index_version")
@@ -123,6 +127,8 @@ class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=500)
     search_type: SearchType = SearchType.semantic
     owner_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    workspace_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    workspace_strict: bool = False
     allowed_document_ids: Optional[List[str]] = Field(default=None, max_length=20000)
     filters: Optional[Dict[str, Any]] = None
     top_k: int = Field(default=5, ge=1, le=1000)
@@ -136,12 +142,12 @@ class SearchRequest(BaseModel):
             raise ValueError("query must not be empty")
         return v
 
-    @field_validator("owner_id")
+    @field_validator("owner_id", "workspace_id")
     @classmethod
-    def check_search_owner_id(cls, v: Optional[str]) -> Optional[str]:
+    def check_search_owner_id(cls, v: Optional[str], info) -> Optional[str]:
         if v is None:
             return None
-        return _validate_safe_id(v, "owner_id")
+        return _validate_safe_id(v, info.field_name)
 
     @field_validator("allowed_document_ids")
     @classmethod
@@ -173,6 +179,8 @@ class SearchResponse(BaseModel):
     search_type: Optional[str] = None
     search_time_ms: Optional[int] = None
     error: Optional[str] = None
+    error_code: Optional[str] = None
+    retryable: Optional[bool] = None
 
 class DocumentCatalogItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -216,6 +224,8 @@ class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=4000)
     session_id: Optional[str] = Field(default=None, max_length=64)
     owner_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    workspace_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    workspace_strict: bool = False
     document_ids: Optional[List[str]] = Field(default=None, max_length=20000)
     allowed_document_ids: Optional[List[str]] = Field(default=None, max_length=20000)
     document_catalog: Optional[List[DocumentCatalogItem]] = Field(default=None, max_length=5000)
@@ -230,7 +240,7 @@ class ChatRequest(BaseModel):
             raise ValueError("question must not be empty")
         return v
 
-    @field_validator("session_id", "owner_id")
+    @field_validator("session_id", "owner_id", "workspace_id")
     @classmethod
     def check_session_id(cls, v: Optional[str], info) -> Optional[str]:
         if v is None:
@@ -298,7 +308,12 @@ class SummarizeResponse(BaseModel):
     success: bool
     summary: str
     key_points: List[str]
+    model: Optional[str] = None
+    provider: Optional[str] = None
+    token_count: Optional[int] = None
     error: Optional[str] = None
+    error_code: Optional[str] = None
+    retryable: Optional[bool] = None
 
 class HealthResponse(BaseModel):
     status: str
@@ -330,3 +345,23 @@ class CleanupUserResponse(BaseModel):
     bm25_removed_documents: int = 0
     bm25_rebuilt: bool = False
     error: Optional[str] = None
+
+
+class BackfillWorkspaceMappingItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    owner_id: str = Field(..., min_length=1, max_length=64)
+    workspace_id: str = Field(..., min_length=1, max_length=64)
+
+    @field_validator("owner_id", "workspace_id")
+    @classmethod
+    def check_mapping_ids(cls, v: str, info) -> str:
+        return _validate_safe_id(v, info.field_name)
+
+
+class BackfillWorkspaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mappings: List[BackfillWorkspaceMappingItem] = Field(..., min_length=1, max_length=100)
+    dry_run: bool = False
+    rebuild_bm25: bool = True

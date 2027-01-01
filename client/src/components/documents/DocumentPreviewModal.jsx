@@ -4,15 +4,26 @@ import {
   FileType, File, AlertCircle, Maximize2, Minimize2, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import { viewDocumentFile, downloadDocument } from '../../api/documentApi';
+import { getFileIconComponent } from '../../utils/fileFormatUtils';
 import Button from '../common/Button';
 import LoadingSpinner from '../common/LoadingSpinner';
 import toast from 'react-hot-toast';
 
+const SUPPORTED_INLINE_TYPES = ['pdf', 'jpg', 'jpeg', 'png', 'txt', 'md', 'csv', 'docx', 'xlsx', 'pptx'];
+const TEXT_INLINE_TYPES = ['txt', 'md', 'csv'];
+const EXTRACTED_INLINE_TYPES = ['docx', 'xlsx', 'pptx'];
+
 const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedChunk }) => {
-  const [loading, setLoading] = useState(true);
+  const isExtractedFormat = EXTRACTED_INLINE_TYPES.includes(doc?.fileType);
+  const isSupportedFormat = SUPPORTED_INLINE_TYPES.includes(doc?.fileType);
+  const [loading, setLoading] = useState(isSupportedFormat && !isExtractedFormat);
   const [error, setError] = useState(null);
   const [blobUrl, setBlobUrl] = useState(null);
-  const [textContent, setTextContent] = useState('');
+  const [textContent, setTextContent] = useState(
+    isExtractedFormat
+      ? (doc?.extractedText || `No text extracted from this ${doc?.fileType?.toUpperCase()} document.`)
+      : ''
+  );
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [imageScale, setImageScale] = useState(1);
 
@@ -23,12 +34,20 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
     let isSubscribed = true;
 
     const fetchFile = async () => {
-      setLoading(true);
       setError(null);
       setImageScale(1);
 
-      if (doc.fileType === 'docx') {
-        setTextContent(doc.extractedText || 'No text extracted from this DOCX document.');
+      if (!SUPPORTED_INLINE_TYPES.includes(doc.fileType)) {
+        setLoading(false);
+        return;
+      }
+
+      setLoading(true);
+
+      if (EXTRACTED_INLINE_TYPES.includes(doc.fileType)) {
+        setTextContent(
+          doc.extractedText || `No text extracted from this ${doc.fileType?.toUpperCase()} document.`
+        );
         setLoading(false);
         return;
       }
@@ -41,7 +60,7 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
           type: res.headers['content-type'] || 'application/octet-stream',
         });
 
-        if (doc.fileType === 'txt') {
+        if (TEXT_INLINE_TYPES.includes(doc.fileType)) {
           const text = await blob.text();
           if (isSubscribed) {
             setTextContent(text);
@@ -81,6 +100,17 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
     };
   }, [isOpen, doc?._id, doc?.fileType, doc?.extractedText]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') {
+        onClose?.();
+      }
+    };
+    document.addEventListener('keydown', handleEsc);
+    return () => document.removeEventListener('keydown', handleEsc);
+  }, [isOpen, onClose]);
+
   if (!isOpen || !doc) return null;
 
   const handleDownload = async () => {
@@ -105,8 +135,9 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
 
   const isPdf = doc.fileType === 'pdf';
   const isImage = ['jpg', 'jpeg', 'png'].includes(doc.fileType);
-  const isTxt = doc.fileType === 'txt';
-  const isDocx = doc.fileType === 'docx';
+  const isTextFormat = TEXT_INLINE_TYPES.includes(doc.fileType);
+  const isExtractedView = EXTRACTED_INLINE_TYPES.includes(doc.fileType);
+  const FormatIcon = getFileIconComponent(doc.fileType);
 
   const pdfViewUrl = isPdf && blobUrl ? (initialPage ? `${blobUrl}#page=${initialPage}` : blobUrl) : null;
 
@@ -116,6 +147,9 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Preview ${doc.title || doc.originalFilename || 'document'}`}
         className={`bg-[#FDFBF7] dark:bg-[#161D27] border border-[#1F1B16]/12 dark:border-[#E6EBF2]/12 rounded-2xl shadow-[0_8px_24px_rgba(31,27,22,0.16)] dark:shadow-[0_12px_36px_rgba(0,0,0,0.5)] flex flex-col w-full transition-[height,max-width] duration-200 overflow-hidden ${
           isFullscreen ? 'h-full max-h-screen' : 'h-[90vh] max-w-5xl'
         }`}
@@ -125,10 +159,9 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
         <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-3 border-b border-[#1F1B16]/8 dark:border-[#E6EBF2]/10 bg-[#F7F4EE] dark:bg-[#1C2533]">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <div className="h-8 w-8 rounded-lg bg-[#EFE9DF] dark:bg-[#232E3F] text-[#5E554A] dark:text-[#A5B1C2] flex items-center justify-center flex-shrink-0">
-              {isPdf && <FileText className="h-4 w-4" strokeWidth={1.5} />}
-              {isImage && <ImageIcon className="h-4 w-4" strokeWidth={1.5} />}
-              {isDocx && <FileType className="h-4 w-4" strokeWidth={1.5} />}
-              {isTxt && <File className="h-4 w-4" strokeWidth={1.5} />}
+              {isPdf ? <FileText className="h-4 w-4" strokeWidth={1.5} /> :
+                isImage ? <ImageIcon className="h-4 w-4" strokeWidth={1.5} /> :
+                <FormatIcon className="h-4 w-4" strokeWidth={1.5} />}
             </div>
             <div className="min-w-0">
               <h3
@@ -143,14 +176,16 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
                   <>
                     <span>·</span>
                     <span className="bg-[#EEF2FA] text-[#1E40AF] border border-[#1E40AF]/20 dark:bg-[#1E2E4A] dark:text-[#7FA4F0] dark:border-[#7FA4F0]/25 px-1.5 py-0.5 rounded">
-                      p. {initialPage}
+                      {doc.fileType === 'pptx' ? `Slide ${initialPage}` : `p. ${initialPage}`}
                     </span>
                   </>
                 )}
                 {doc.pageCount && doc.pageCount > 1 && (
                   <>
                     <span>·</span>
-                    <span>{doc.pageCount} pages</span>
+                    <span>
+                      {doc.pageCount} {doc.fileType === 'pptx' ? 'slides' : doc.fileType === 'xlsx' ? 'sections' : 'pages'}
+                    </span>
                   </>
                 )}
               </div>
@@ -164,6 +199,7 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
                   onClick={() => setImageScale((s) => Math.max(0.5, s - 0.25))}
                   className="p-1 hover:bg-[#FDFBF7] dark:hover:bg-[#232E3F] rounded text-[#5E554A] dark:text-[#A5B1C2] transition-colors duration-150"
                   title="Zoom out"
+                  aria-label="Zoom out"
                 >
                   <ZoomOut className="h-3.5 w-3.5" strokeWidth={1.5} />
                 </button>
@@ -174,6 +210,7 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
                   onClick={() => setImageScale((s) => Math.min(3, s + 0.25))}
                   className="p-1 hover:bg-[#FDFBF7] dark:hover:bg-[#232E3F] rounded text-[#5E554A] dark:text-[#A5B1C2] transition-colors duration-150"
                   title="Zoom in"
+                  aria-label="Zoom in"
                 >
                   <ZoomIn className="h-3.5 w-3.5" strokeWidth={1.5} />
                 </button>
@@ -210,6 +247,7 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
               onClick={() => setIsFullscreen(!isFullscreen)}
               className="p-1.5 text-[#7B7266] hover:text-[#1F1B16] dark:text-[#7D8A9C] dark:hover:text-[#E8EDF4] rounded-lg hover:bg-[#EFE9DF] dark:hover:bg-[#232E3F] transition-colors duration-150"
               title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+              aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
             >
               {isFullscreen ? (
                 <Minimize2 className="h-4 w-4" strokeWidth={1.5} />
@@ -287,7 +325,7 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
                 </div>
               )}
 
-              {isTxt && (
+              {isTextFormat && (
                 <div className="w-full h-full bg-[#1F1B16] dark:bg-[#0B0F15] rounded-lg p-5 overflow-auto border border-transparent dark:border-[#E6EBF2]/10">
                   <pre className="text-[#F7F4EE] dark:text-[#E8EDF4] font-mono text-xs sm:text-sm whitespace-pre-wrap leading-relaxed select-text">
                     {textContent || doc.extractedText || 'Empty text document.'}
@@ -295,13 +333,13 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
                 </div>
               )}
 
-              {isDocx && (
+              {isExtractedView && (
                 <div className="w-full h-full max-w-4xl bg-[#FDFBF7] dark:bg-[#161D27] rounded-xl border border-[#1F1B16]/10 dark:border-[#E6EBF2]/12 p-6 flex flex-col">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 mb-4 border-b border-[#1F1B16]/8 dark:border-[#E6EBF2]/10">
                     <div className="flex items-center gap-2 text-xs text-[#1E40AF] bg-[#EEF2FA] border-[#1E40AF]/20 dark:text-[#7FA4F0] dark:bg-[#1E2E4A] dark:border-[#7FA4F0]/25 px-3 py-1.5 rounded-lg border">
                       <FileType className="h-4 w-4 flex-shrink-0" strokeWidth={1.5} />
                       <span>
-                        Extracted text view. Download the original DOCX to inspect tables, layout, and embedded images.
+                        Extracted text view. Download the original {doc.fileType?.toUpperCase()} to inspect full formatting and layout.
                       </span>
                     </div>
                     <Button
@@ -310,13 +348,40 @@ const DocumentPreviewModal = ({ isOpen, onClose, doc, initialPage, highlightedCh
                       size="sm"
                       leftIcon={<Download className="h-3.5 w-3.5" strokeWidth={1.5} />}
                     >
-                      Download DOCX
+                      Download {doc.fileType?.toUpperCase()}
                     </Button>
                   </div>
                   <div className="flex-1 overflow-auto bg-[#F7F4EE] dark:bg-[#0F141B] border border-[#1F1B16]/8 dark:border-[#E6EBF2]/10 p-4 rounded-lg">
                     <pre className="text-[#1F1B16] dark:text-[#E8EDF4] font-sans text-sm whitespace-pre-wrap leading-relaxed select-text">
                       {textContent}
                     </pre>
+                  </div>
+                </div>
+              )}
+
+              {!isPdf && !isImage && !isTextFormat && !isExtractedView && (
+                <div className="max-w-lg p-6 bg-[#FDFBF7] dark:bg-[#161D27] rounded-xl border border-[#1F1B16]/12 dark:border-[#E6EBF2]/12 text-center space-y-3">
+                  <File className="h-8 w-8 text-[#7B7266] dark:text-[#7D8A9C] mx-auto" strokeWidth={1.5} />
+                  <h4 className="font-medium text-[#1F1B16] dark:text-[#E8EDF4]">
+                    Inline preview not supported for {doc.fileType?.toUpperCase() || 'this format'}
+                  </h4>
+                  <p className="text-xs text-[#5E554A] dark:text-[#A5B1C2]">
+                    {doc.extractedText
+                      ? doc.extractedText.slice(0, 400) + (doc.extractedText.length > 400 ? '...' : '')
+                      : 'Download the original file to inspect it on your device.'}
+                  </p>
+                  <div className="pt-2 flex justify-center gap-2">
+                    <Button
+                      onClick={handleDownload}
+                      variant="primary"
+                      size="sm"
+                      leftIcon={<Download className="h-4 w-4" strokeWidth={1.5} />}
+                    >
+                      Download file
+                    </Button>
+                    <Button onClick={onClose} variant="outline" size="sm">
+                      Close
+                    </Button>
                   </div>
                 </div>
               )}

@@ -8,18 +8,24 @@ import api from '../api/axiosClient';
 const AdminDashboardPage = () => {
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [statsError, setStatsError] = useState('');
   const [health, setHealth] = useState({ backend: 'checking', ai: 'checking' });
 
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const res = await getStats();
-        setStats(res.data?.data || res.data || {});
-      } catch {
-        setStats({});
-      }
+  const fetchData = async () => {
+    setLoading(true);
+    setStatsError('');
+    try {
+      const res = await getStats();
+      setStats(res.data?.data || res.data || {});
+    } catch (err) {
+      setStats(null);
+      setStatsError(err?.response?.data?.message || 'Failed to load admin system statistics.');
+    } finally {
       setLoading(false);
-    };
+    }
+  };
+
+  useEffect(() => {
     fetchData();
 
     const checkHealth = async () => {
@@ -105,17 +111,30 @@ const AdminDashboardPage = () => {
     );
   }
 
+  const byType = stats?.byFileType || {};
+  const pdfCount = byType.pdf || 0;
+  const docxCount = byType.docx || 0;
+  const xlsxCount = byType.xlsx || 0;
+  const pptxCount = byType.pptx || 0;
+  const mdCount = byType.md || 0;
+  const csvCount = byType.csv || 0;
+  const txtCount = byType.txt || 0;
+  const imageCount = (byType.jpg || 0) + (byType.jpeg || 0) + (byType.png || 0);
+  const knownSum = pdfCount + docxCount + xlsxCount + pptxCount + mdCount + csvCount + txtCount + imageCount;
+  const otherCount = Math.max(0, totalDocs - knownSum);
+
   const fileBreakdown = [
-    { label: 'PDF', count: stats?.byFileType?.pdf || 0, color: 'bg-[#1E40AF] dark:bg-[#3B63B8]' },
-    { label: 'DOCX', count: stats?.byFileType?.docx || 0, color: 'bg-[#5E554A] dark:bg-[#7D8A9C]' },
-    { label: 'TXT', count: stats?.byFileType?.txt || 0, color: 'bg-[#9C9386] dark:bg-[#4B586E]' },
-    {
-      label: 'Images',
-      count: (stats?.byFileType?.jpg || 0) + (stats?.byFileType?.jpeg || 0) + (stats?.byFileType?.png || 0),
-      color: 'bg-[#D97706] dark:bg-[#F59E0B]',
-    },
+    { label: 'PDF', count: pdfCount, color: 'bg-[#1E40AF] dark:bg-[#3B63B8]' },
+    { label: 'DOCX', count: docxCount, color: 'bg-[#5E554A] dark:bg-[#7D8A9C]' },
+    { label: 'XLSX', count: xlsxCount, color: 'bg-[#15803D] dark:bg-[#34D399]' },
+    { label: 'PPTX', count: pptxCount, color: 'bg-[#B45309] dark:bg-[#F59E0B]' },
+    { label: 'MD', count: mdCount, color: 'bg-[#7C3AED] dark:bg-[#A78BFA]' },
+    { label: 'CSV', count: csvCount, color: 'bg-[#0F766E] dark:bg-[#2DD4BF]' },
+    { label: 'TXT', count: txtCount, color: 'bg-[#9C9386] dark:bg-[#4B586E]' },
+    { label: 'Images', count: imageCount, color: 'bg-[#D97706] dark:bg-[#FBBF24]' },
+    ...(otherCount > 0 ? [{ label: 'Other', count: otherCount, color: 'bg-[#64748B] dark:bg-[#94A3B8]' }] : []),
   ];
-  const breakdownDenom = totalDocs || 1;
+  const breakdownDenom = Math.max(totalDocs, knownSum, 1);
   const maxCategoryCount =
     stats?.categories && stats.categories.length > 0
       ? Math.max(...stats.categories.map((c) => c.count || 0), 1)
@@ -129,6 +148,22 @@ const AdminDashboardPage = () => {
           System overview, corpus composition, and service health
         </p>
       </div>
+
+      {statsError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-[#B91C1C]/25 dark:border-[#F87171]/25 bg-[#FEF2F2] dark:bg-[#2C1619] px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        >
+          <p className="text-sm text-[#991B1B] dark:text-[#FCA5A5]">{statsError}</p>
+          <button
+            type="button"
+            onClick={fetchData}
+            className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#FDFBF7] dark:bg-[#161D27] border border-[#B91C1C]/25 dark:border-[#F87171]/30 text-[#B91C1C] dark:text-[#FCA5A5] hover:bg-[#FEE2E2] dark:hover:bg-[#3A1B20]"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Stat Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

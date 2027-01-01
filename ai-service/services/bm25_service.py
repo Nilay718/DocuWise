@@ -40,6 +40,7 @@ class BM25Service:
         self._lock = threading.RLock()
         self._documents = {}  # doc_id -> list of chunks (local/memory mode)
         self._doc_owners = {}  # doc_id -> owner_id (local/memory mode)
+        self._doc_workspaces = {}  # doc_id -> workspace_id (local/memory mode)
         self._index = None
         self._corpus = []  # flattened list of all chunks for BM25
         self._corpus_metadata = []  # parallel metadata array
@@ -80,13 +81,30 @@ class BM25Service:
             _request_corpus_cache.reset(token)
 
     @staticmethod
-    def _filter_chunks_by_owner(docs_by_id: dict, owner_id: Optional[str]) -> dict:
-        if not owner_id:
+    def _filter_chunks_by_owner(
+        docs_by_id: dict,
+        owner_id: Optional[str],
+        workspace_id: Optional[str] = None,
+        workspace_strict: bool = False,
+    ) -> dict:
+        target_owner = str(owner_id).strip() if owner_id else None
+        target_ws = str(workspace_id).strip() if workspace_id else None
+        if not target_owner and not target_ws:
             return docs_by_id or {}
-        target_owner = str(owner_id)
         filtered = {}
         for doc_id, chunks in (docs_by_id or {}).items():
-            owned_chunks = [c for c in (chunks or []) if str(c.get('owner_id') or '') == target_owner]
+            owned_chunks = []
+            for c in (chunks or []):
+                if target_owner and str(c.get('owner_id') or '').strip() != target_owner:
+                    continue
+                c_ws_raw = c.get('workspace_id')
+                c_ws = str(c_ws_raw).strip() if c_ws_raw is not None and str(c_ws_raw).strip() else None
+                if target_ws:
+                    if workspace_strict and c_ws != target_ws:
+                        continue
+                    if not workspace_strict and c_ws is not None and c_ws != target_ws:
+                        continue
+                owned_chunks.append(c)
             if owned_chunks:
                 filtered[doc_id] = owned_chunks
         return filtered
@@ -95,6 +113,8 @@ class BM25Service:
         self,
         allowed_document_ids: Optional[list[str]] = None,
         owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        workspace_strict: bool = False,
     ) -> dict:
         if allowed_document_ids is not None and len(allowed_document_ids) == 0:
             return {}
@@ -108,12 +128,18 @@ class BM25Service:
                 # Fail closed in shared Qdrant mode when neither owner_id nor document scope is given
                 return {}
             if cache is not None and normalized_owner in cache["by_owner"]:
-                return cache["by_owner"][normalized_owner]
-            docs = vs.get_chunks_for_owner(normalized_owner)
-            if cache is not None:
-                cache["by_owner"][normalized_owner] = docs
-                cache["by_id"].update(docs)
-            return docs
+                docs = cache["by_owner"][normalized_owner]
+            else:
+                docs = vs.get_chunks_for_owner(normalized_owner)
+                if cache is not None:
+                    cache["by_owner"][normalized_owner] = docs
+                    cache["by_id"].update(docs)
+            return self._filter_chunks_by_owner(
+                docs,
+                owner_id=normalized_owner,
+                workspace_id=workspace_id,
+                workspace_strict=workspace_strict,
+            )
 
         ordered_ids = list(dict.fromkeys(str(doc_id) for doc_id in allowed_document_ids if doc_id))
         if not ordered_ids:
@@ -130,10 +156,14 @@ class BM25Service:
                 for doc_id in ordered_ids
                 if cache["by_id"].get(doc_id)
             }
-            return self._filter_chunks_by_owner(docs, owner_id)
+            return self._filter_chunks_by_owner(
+                docs, owner_id=owner_id, workspace_id=workspace_id, workspace_strict=workspace_strict
+            )
 
         docs = vs.get_chunks_for_documents(ordered_ids)
-        return self._filter_chunks_by_owner(docs, owner_id)
+        return self._filter_chunks_by_owner(
+            docs, owner_id=owner_id, workspace_id=workspace_id, workspace_strict=workspace_strict
+        )
 
     def _build_bm25_components(self, documents_by_id: dict):
         """Build BM25Okapi + Lucene-positive IDF and parallel metadata for any document map."""
@@ -143,14 +173,18 @@ class BM25Service:
         for doc_id, chunks in (documents_by_id or {}).items():
             doc_id_str = str(doc_id)
             fallback_owner = self._doc_owners.get(doc_id_str)
+            fallback_ws = self._doc_workspaces.get(doc_id_str)
             for chunk in chunks:
                 text = chunk.get('text', '')
                 if not text:
                     continue
+                raw_ws = chunk.get('workspace_id') if chunk.get('workspace_id') is not None else fallback_ws
+                norm_ws = str(raw_ws).strip() if raw_ws is not None and str(raw_ws).strip() else None
                 corpus.append(self._tokenize(text))
                 corpus_metadata.append({
                     'document_id': doc_id_str,
                     'owner_id': str(chunk['owner_id']) if chunk.get('owner_id') else fallback_owner,
+                    'workspace_id': norm_ws,
                     'chunk_index': chunk.get('chunk_index', 0),
                     'page_number': chunk.get('page_number'),
                     'text': text,
@@ -178,9 +212,16 @@ class BM25Service:
         self,
         allowed_document_ids: Optional[list[str]] = None,
         owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        workspace_strict: bool = False,
     ):
         if self.uses_qdrant_source():
-            docs_by_id = self._load_qdrant_documents(allowed_document_ids, owner_id=owner_id)
+            docs_by_id = self._load_qdrant_documents(
+                allowed_document_ids,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                workspace_strict=workspace_strict,
+            )
             return self._build_bm25_components(docs_by_id)
 
         with self._lock:
@@ -200,7 +241,7 @@ class BM25Service:
         tokens = []
         raw_chunks = re.findall(r'[^\s,;:"\'()\[\]{}!?<>]+', text)
         for chunk in raw_chunks:
-            chunk_clean = chunk.strip('-/.')
+            chunk_clean = chunk.strip('-/.*`~')
             if not chunk_clean:
                 continue
             sub_words = []
@@ -246,17 +287,24 @@ class BM25Service:
         query: str,
         allowed_document_ids: list[str] = None,
         owner_id: str = None,
-        limit: int = 3
+        limit: int = 3,
+        workspace_id: str = None,
+        workspace_strict: bool = False,
     ) -> list[dict]:
         """
         Find near-match handles/codes inside allowed_document_ids/owner_id when an exact identifier
         or handle lookup misses (for example, 'nilayranjan_09' -> '@_nilayranjan_09').
-        Strictly respects allowed_document_ids and owner_id ownership filtering.
+        Strictly respects allowed_document_ids, owner_id, and workspace_id ownership filtering.
         """
         if allowed_document_ids is not None and len(allowed_document_ids) == 0:
             return []
 
-        index, corpus, corpus_metadata = self._get_active_components(allowed_document_ids, owner_id=owner_id)
+        index, corpus, corpus_metadata = self._get_active_components(
+            allowed_document_ids,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            workspace_strict=workspace_strict,
+        )
         if not corpus_metadata or index is None:
             return []
 
@@ -269,6 +317,7 @@ class BM25Service:
 
         allowed_set = set(allowed_document_ids) if allowed_document_ids is not None else None
         target_owner = str(owner_id) if owner_id else None
+        target_ws = str(workspace_id).strip() if workspace_id else None
         surface_re = re.compile(r'[@#]?[A-Za-z0-9_][A-Za-z0-9_./-]{2,}')
         seen_candidates: dict[str, dict] = {}
 
@@ -278,6 +327,12 @@ class BM25Service:
                 continue
             if target_owner is not None and str(meta.get('owner_id') or '') != target_owner:
                 continue
+            if target_ws:
+                m_ws = meta.get('workspace_id')
+                if workspace_strict and m_ws != target_ws:
+                    continue
+                if not workspace_strict and m_ws is not None and m_ws != target_ws:
+                    continue
 
             text = meta.get('text', '')
             if not text:
@@ -323,7 +378,13 @@ class BM25Service:
 
         return list(seen_candidates.values())
     
-    def index_document(self, document_id: str, chunks: list[dict], owner_id: Optional[str] = None):
+    def index_document(
+        self,
+        document_id: str,
+        chunks: list[dict],
+        owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ):
         """Add document chunks to the BM25 index."""
         if self.uses_qdrant_source():
             return
@@ -331,31 +392,65 @@ class BM25Service:
             doc_key = str(document_id)
             if owner_id:
                 self._doc_owners[doc_key] = str(owner_id)
-            self._documents[doc_key] = chunks
+            norm_ws = str(workspace_id).strip() if workspace_id else None
+            if norm_ws:
+                self._doc_workspaces[doc_key] = norm_ws
+            stored_chunks = []
+            for ch in (chunks or []):
+                if isinstance(ch, dict):
+                    ch_copy = ch.copy()
+                    if owner_id and not ch_copy.get('owner_id'):
+                        ch_copy['owner_id'] = str(owner_id)
+                    if norm_ws and not ch_copy.get('workspace_id'):
+                        ch_copy['workspace_id'] = norm_ws
+                    stored_chunks.append(ch_copy)
+                else:
+                    stored_chunks.append(ch)
+            self._documents[doc_key] = stored_chunks
             self._dirty = True
     
-    def get_document_chunks(self, document_id: str, limit: int = 2, owner_id: Optional[str] = None) -> list[dict]:
-        """Return ordered indexed chunks for a specific document_id strictly scoped to owner_id when set."""
+    def get_document_chunks(
+        self,
+        document_id: str,
+        limit: int = 2,
+        owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        workspace_strict: bool = False,
+    ) -> list[dict]:
+        """Return ordered indexed chunks for a specific document_id strictly scoped to owner_id and workspace_id."""
         doc_key = str(document_id)
+        target_ws = str(workspace_id).strip() if workspace_id else None
         if self.uses_qdrant_source():
-            docs = self._load_qdrant_documents([doc_key], owner_id=owner_id)
+            docs = self._load_qdrant_documents(
+                [doc_key],
+                owner_id=owner_id,
+                workspace_id=target_ws,
+                workspace_strict=workspace_strict,
+            )
             chunks = list(docs.get(doc_key, []))
         else:
             with self._lock:
                 raw_chunks = list(self._documents.get(doc_key, []))
-            if owner_id:
-                target_owner = str(owner_id)
                 fallback_owner = self._doc_owners.get(doc_key)
-                chunks = [
-                    c for c in raw_chunks
-                    if str(c.get('owner_id') or fallback_owner or '') == target_owner
-                ]
-            else:
-                chunks = raw_chunks
+                fallback_ws = self._doc_workspaces.get(doc_key)
+            target_owner = str(owner_id) if owner_id else None
+            chunks = []
+            for c in raw_chunks:
+                if target_owner and str(c.get('owner_id') or fallback_owner or '') != target_owner:
+                    continue
+                c_ws_raw = c.get('workspace_id') if c.get('workspace_id') is not None else fallback_ws
+                c_ws = str(c_ws_raw).strip() if c_ws_raw is not None and str(c_ws_raw).strip() else None
+                if target_ws:
+                    if workspace_strict and c_ws != target_ws:
+                        continue
+                    if not workspace_strict and c_ws is not None and c_ws != target_ws:
+                        continue
+                chunks.append(c)
         chunks.sort(key=lambda c: (c.get('chunk_index') is None, c.get('chunk_index') or 0))
         return [{
             'document_id': doc_key,
             'owner_id': c.get('owner_id'),
+            'workspace_id': c.get('workspace_id'),
             'chunk_index': c.get('chunk_index', i),
             'page_number': c.get('page_number'),
             'text': c.get('text', ''),
@@ -368,9 +463,53 @@ class BM25Service:
         with self._lock:
             doc_key = str(document_id)
             self._doc_owners.pop(doc_key, None)
+            self._doc_workspaces.pop(doc_key, None)
             if doc_key in self._documents:
                 del self._documents[doc_key]
                 self._dirty = True
+
+    def backfill_workspace(self, owner_id: str, workspace_id: str, rebuild: bool = True) -> dict:
+        """Stamp workspace_id onto in-memory BM25 chunks for owner_id without losing chunk state."""
+        owner_str = str(owner_id or '').strip()
+        target_ws = str(workspace_id or '').strip()
+        if self.uses_qdrant_source():
+            return {'updated_documents': 0, 'conflict': False, 'mode': 'qdrant_shared'}
+
+        with self._lock:
+            updated_docs = 0
+            for doc_key, chunks in list(self._documents.items()):
+                doc_owner = self._doc_owners.get(doc_key)
+                belongs_to_owner = (doc_owner == owner_str) or any(
+                    isinstance(c, dict) and str(c.get('owner_id') or '') == owner_str
+                    for c in (chunks or [])
+                )
+                if not belongs_to_owner:
+                    continue
+
+                # Refuse to overwrite conflicting non-null workspace_id
+                existing_doc_ws = self._doc_workspaces.get(doc_key)
+                if existing_doc_ws and existing_doc_ws != target_ws:
+                    return {'updated_documents': updated_docs, 'conflict': True, 'document_id': doc_key}
+                for c in (chunks or []):
+                    if isinstance(c, dict):
+                        c_ws = c.get('workspace_id')
+                        if c_ws is not None and str(c_ws).strip() and str(c_ws).strip() != target_ws:
+                            return {'updated_documents': updated_docs, 'conflict': True, 'document_id': doc_key}
+
+                self._doc_workspaces[doc_key] = target_ws
+                changed = False
+                for c in (chunks or []):
+                    if isinstance(c, dict) and not c.get('workspace_id'):
+                        c['workspace_id'] = target_ws
+                        changed = True
+                if changed or not existing_doc_ws:
+                    updated_docs += 1
+
+            if updated_docs > 0:
+                self._dirty = True
+            if rebuild and self._dirty:
+                self._rebuild_index()
+            return {'updated_documents': updated_docs, 'conflict': False, 'rebuilt': not self._dirty}
 
     def remove_documents(self, document_ids: list[str], rebuild: bool = True) -> dict:
         """Remove multiple documents from BM25 and optionally rebuild the index immediately."""
@@ -378,6 +517,7 @@ class BM25Service:
             with self._lock:
                 self._documents.clear()
                 self._doc_owners.clear()
+                self._doc_workspaces.clear()
                 self._index = None
                 self._corpus = []
                 self._corpus_metadata = []
@@ -393,6 +533,7 @@ class BM25Service:
             removed = 0
             for doc_id in target_ids:
                 self._doc_owners.pop(doc_id, None)
+                self._doc_workspaces.pop(doc_id, None)
                 if doc_id in self._documents:
                     del self._documents[doc_id]
                     removed += 1
@@ -423,11 +564,14 @@ class BM25Service:
         with self._lock:
             self._documents = dict(documents_by_id or {})
             self._doc_owners = {}
+            self._doc_workspaces = {}
             for doc_id, chunks in self._documents.items():
                 for chunk in (chunks or []):
-                    if isinstance(chunk, dict) and chunk.get('owner_id'):
-                        self._doc_owners[str(doc_id)] = str(chunk['owner_id'])
-                        break
+                    if isinstance(chunk, dict):
+                        if chunk.get('owner_id') and str(doc_id) not in self._doc_owners:
+                            self._doc_owners[str(doc_id)] = str(chunk['owner_id'])
+                        if chunk.get('workspace_id') and str(doc_id) not in self._doc_workspaces:
+                            self._doc_workspaces[str(doc_id)] = str(chunk['workspace_id'])
             self._dirty = True
             self._rebuild_index()
             return {
@@ -505,11 +649,12 @@ class BM25Service:
         query: str,
         allowed_document_ids: list[str] = None,
         owner_id: str = None,
+        workspace_id: str = None,
+        workspace_strict: bool = False,
     ) -> tuple[str, dict[str, str]]:
-        """Resolve unambiguous OOV alphabetic typos against allowed_document_ids/owner_id only.
+        """Resolve unambiguous OOV alphabetic typos against allowed_document_ids/owner_id/workspace_id only.
 
-        Strictly preserves owner isolation (never inspects other users' documents),
-        exact-match precedence, stopwords, and exact identifiers/codes.
+        Strictly preserves owner and workspace isolation, exact-match precedence, stopwords, and exact identifiers.
         """
         if not query or not query.strip():
             return query, {}
@@ -518,18 +663,30 @@ class BM25Service:
 
         normalized_query = unicodedata.normalize('NFKC', query)
 
-        index, corpus, corpus_metadata = self._get_active_components(allowed_document_ids, owner_id=owner_id)
+        index, corpus, corpus_metadata = self._get_active_components(
+            allowed_document_ids,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            workspace_strict=workspace_strict,
+        )
         if index is None or not corpus:
             return query, {}
 
         allowed_set = set(allowed_document_ids) if allowed_document_ids is not None else None
         target_owner = str(owner_id) if owner_id else None
+        target_ws = str(workspace_id).strip() if workspace_id else None
         owner_vocab: set[str] = set()
         for i, meta in enumerate(corpus_metadata):
             if allowed_set is not None and meta.get('document_id') not in allowed_set:
                 continue
             if target_owner is not None and str(meta.get('owner_id') or '') != target_owner:
                 continue
+            if target_ws:
+                m_ws = meta.get('workspace_id')
+                if workspace_strict and m_ws != target_ws:
+                    continue
+                if not workspace_strict and m_ws is not None and m_ws != target_ws:
+                    continue
             owner_vocab.update(index.doc_freqs[i].keys())
 
         if not owner_vocab:
@@ -626,12 +783,19 @@ class BM25Service:
         allowed_document_ids: list[str] = None,
         owner_id: str = None,
         top_k: int = 20,
+        workspace_id: str = None,
+        workspace_strict: bool = False,
     ) -> list[dict]:
         """Search using BM25 ranking."""
         if allowed_document_ids is not None and len(allowed_document_ids) == 0:
             return []
 
-        index, corpus, corpus_metadata = self._get_active_components(allowed_document_ids, owner_id=owner_id)
+        index, corpus, corpus_metadata = self._get_active_components(
+            allowed_document_ids,
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            workspace_strict=workspace_strict,
+        )
         if index is None or not corpus:
             return []
 
@@ -647,6 +811,7 @@ class BM25Service:
 
         allowed_set = set(allowed_document_ids) if allowed_document_ids is not None else None
         target_owner = str(owner_id) if owner_id else None
+        target_ws = str(workspace_id).strip() if workspace_id else None
 
         # Build results with scores
         results = []
@@ -656,14 +821,22 @@ class BM25Service:
                 continue
             meta = corpus_metadata[i]
 
-            # Filter by allowed documents and owner
+            # Filter by allowed documents, mandatory owner, and additive workspace
             if allowed_set is not None and meta['document_id'] not in allowed_set:
                 continue
             if target_owner is not None and str(meta.get('owner_id') or '') != target_owner:
                 continue
+            if target_ws:
+                m_ws = meta.get('workspace_id')
+                if workspace_strict and m_ws != target_ws:
+                    continue
+                if not workspace_strict and m_ws is not None and m_ws != target_ws:
+                    continue
 
             item = {
                 'document_id': meta['document_id'],
+                'owner_id': meta.get('owner_id'),
+                'workspace_id': meta.get('workspace_id'),
                 'chunk_index': meta['chunk_index'],
                 'page_number': meta['page_number'],
                 'text': meta['text'],

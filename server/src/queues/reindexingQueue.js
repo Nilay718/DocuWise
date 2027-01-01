@@ -27,6 +27,7 @@ export const buildMigrationDocPayload = (doc, { targetCollection, targetIndexVer
     file_type: doc.fileType,
     original_filename: doc.originalFilename,
     owner_id: ownerIdStr,
+    ...(doc.workspace ? { workspace_id: String(doc.workspace) } : {}),
     storage_provider: storageProvider,
     target_collection: targetCollection,
     index_version: targetIndexVersion,

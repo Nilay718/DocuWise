@@ -2,9 +2,49 @@ import mongoose from 'mongoose';
 import ChatSession from '../models/ChatSession.js';
 import ChatMessage from '../models/ChatMessage.js';
 import Document from '../models/Document.js';
-import aiServiceClient from './aiServiceClient.js';
+import aiServiceClient, { classifyUpstreamAiError } from './aiServiceClient.js';
 import ApiError from '../utils/ApiError.js';
 import { formatLocalDateKey, resolveServerTimeContext } from '../utils/timeContext.js';
+import workspaceService from './workspaceService.js';
+
+const MAX_CHAT_HISTORY_CHARS = 6000;
+const MAX_CHAT_HISTORY_MESSAGE_CHARS = 1500;
+
+export const buildBoundedChatHistory = (
+  messages = [],
+  { maxChars = MAX_CHAT_HISTORY_CHARS, maxMessageChars = MAX_CHAT_HISTORY_MESSAGE_CHARS } = {}
+) => {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const selected = [];
+  let usedChars = 0;
+
+  for (const m of messages) {
+    const rawContent = String(m?.content || '').trim();
+    if (!rawContent) continue;
+    const clipped = rawContent.length > maxMessageChars
+      ? `${rawContent.slice(0, maxMessageChars).trimEnd()}...`
+      : rawContent;
+
+    if (selected.length > 0 && usedChars + clipped.length > maxChars) {
+      break;
+    }
+
+    const item = {
+      role: m.role || 'user',
+      content: clipped,
+    };
+    if (m.createdAt) {
+      const dt = new Date(m.createdAt);
+      if (!Number.isNaN(dt.getTime())) {
+        item.created_at = dt.toISOString();
+      }
+    }
+    selected.push(item);
+    usedChars += clipped.length;
+  }
+
+  return selected.reverse();
+};
 
 export const MAX_CHAT_SCOPED_IDS = 2000;
 export const MAX_CHAT_FILTERED_IDS = 20000;
@@ -49,101 +89,232 @@ const selectPrioritizedCatalog = (catalog = [], question = '', maxItems = MAX_CH
 };
 
 class ChatService {
-  async createSession(userId, title = 'New Chat') {
-    const session = await ChatSession.create({ user: userId, title });
-    return session;
+  async _resolveWorkspaceContext(userId, options = {}) {
+    if (options.workspaceContext) {
+      return options.workspaceContext;
+    }
+    return await workspaceService.resolvePersonalWorkspaceContext(userId, options.workspaceId ?? null);
+  }
+
+  async _resolveAuthorizedScopedDocuments(userId, workspaceContext, rawIds = []) {
+    const seen = new Set();
+    const uniqueIds = [];
+    for (const raw of Array.isArray(rawIds) ? rawIds : []) {
+      const idStr = String(raw || '').trim();
+      if (!idStr) continue;
+      if (!mongoose.Types.ObjectId.isValid(idStr)) {
+        throw new ApiError(400, 'Invalid document ID in workspace scope', 'VALIDATION_ERROR');
+      }
+      if (!seen.has(idStr)) {
+        seen.add(idStr);
+        uniqueIds.push(idStr);
+      }
+    }
+
+    if (uniqueIds.length === 0) {
+      return { uniqueIds: [], authorizedDocs: [], authorizedIds: [] };
+    }
+
+    const filter = workspaceService.buildDocumentScopeFilter(userId, workspaceContext, {
+      _id: { $in: uniqueIds },
+    });
+    const docs = await Document.find(filter)
+      .select('_id title originalFilename fileType status')
+      .lean();
+
+    const byId = new Map(docs.map((doc) => [String(doc._id), doc]));
+    const authorizedDocs = uniqueIds.map((id) => byId.get(id)).filter(Boolean);
+    const authorizedIds = authorizedDocs.map((doc) => doc._id);
+    return { uniqueIds, authorizedDocs, authorizedIds };
+  }
+
+  async _attachScopedDocuments(sessions = []) {
+    const list = Array.isArray(sessions) ? sessions : [sessions];
+    const allIds = [];
+    const seen = new Set();
+    for (const s of list) {
+      if (!s) continue;
+      const rawRefs = Array.isArray(s.scopedDocuments) && s.scopedDocuments.length > 0
+        ? s.scopedDocuments
+        : (s.document ? [s.document] : []);
+      for (const ref of rawRefs) {
+        const idStr = String(ref?._id || ref || '').trim();
+        if (idStr && mongoose.Types.ObjectId.isValid(idStr) && !seen.has(idStr)) {
+          seen.add(idStr);
+          allIds.push(idStr);
+        }
+      }
+    }
+
+    let docsById = new Map();
+    if (allIds.length > 0) {
+      const docs = await Document.find({ _id: { $in: allIds } })
+        .select('_id owner workspace title originalFilename fileType status')
+        .lean();
+      docsById = new Map(docs.map((d) => [String(d._id), d]));
+    }
+
+    return list.map((s) => {
+      if (!s) return s;
+      const plain = typeof s.toObject === 'function' ? s.toObject() : { ...s };
+      const ownerStr = String(plain.user?._id || plain.user || '');
+      const wsStr = plain.workspace ? String(plain.workspace) : null;
+      const rawRefs = Array.isArray(plain.scopedDocuments) && plain.scopedDocuments.length > 0
+        ? plain.scopedDocuments
+        : (plain.document ? [plain.document] : []);
+
+      const hydrated = [];
+      for (const ref of rawRefs) {
+        const idStr = String(ref?._id || ref || '').trim();
+        const found = docsById.get(idStr);
+        if (!found) continue;
+        if (ownerStr && String(found.owner) !== ownerStr) continue;
+        if (wsStr && found.workspace && String(found.workspace) !== wsStr) continue;
+        hydrated.push({
+          _id: found._id,
+          title: found.title || found.originalFilename || 'Document',
+          originalFilename: found.originalFilename,
+          fileType: found.fileType,
+          status: found.status,
+        });
+      }
+      plain.scopedDocuments = hydrated;
+      return plain;
+    });
+  }
+
+  async createSession(userId, title = 'New Chat', options = {}) {
+    const workspaceContext = await this._resolveWorkspaceContext(userId, options);
+    if (!workspaceContext?.workspaceId) {
+      throw new ApiError(500, 'Personal workspace could not be resolved for chat session creation', 'WORKSPACE_REQUIRED');
+    }
+
+    const rawScopedInput = Array.isArray(options.documentIds)
+      ? options.documentIds
+      : (options.documentId ? [options.documentId] : []);
+    const { uniqueIds, authorizedIds } = await this._resolveAuthorizedScopedDocuments(
+      userId,
+      workspaceContext,
+      rawScopedInput
+    );
+    if (uniqueIds.length > 0 && authorizedIds.length !== uniqueIds.length) {
+      throw new ApiError(404, 'Selected document not found', 'DOCUMENT_NOT_FOUND');
+    }
+
+    const session = await ChatSession.create({
+      user: userId,
+      workspace: workspaceContext.workspaceId,
+      title,
+      ...(authorizedIds.length === 1 ? { document: authorizedIds[0] } : {}),
+      scopedDocuments: authorizedIds,
+    });
+    const [enriched] = await this._attachScopedDocuments([session]);
+    return enriched;
   }
   
-  async getSessions(userId) {
-    return ChatSession.find({ user: userId })
+  async getSessions(userId, options = {}) {
+    const workspaceContext = await this._resolveWorkspaceContext(userId, options);
+    const filter = workspaceService.buildChatSessionScopeFilter(userId, workspaceContext);
+    const sessions = await ChatSession.find(filter)
       .sort({ updatedAt: -1 })
       .lean();
+    return this._attachScopedDocuments(sessions);
   }
   
-  async getSession(sessionId, userId) {
-    const session = await ChatSession.findOne({ _id: sessionId, user: userId }).lean();
+  async getSession(sessionId, userId, options = {}) {
+    const workspaceContext = await this._resolveWorkspaceContext(userId, options);
+    const filter = workspaceService.buildChatSessionScopeFilter(userId, workspaceContext, { _id: sessionId });
+    const session = await ChatSession.findOne(filter).lean();
     if (!session) throw new ApiError(404, 'Session not found');
     
     const messages = await ChatMessage.find({ session: sessionId })
       .sort({ createdAt: 1, _id: 1 })
       .lean();
     
-    return { ...session, messages };
+    const [enriched] = await this._attachScopedDocuments([session]);
+    return { ...enriched, messages };
+  }
+
+  async updateSession(sessionId, userId, updates = {}, options = {}) {
+    const workspaceContext = await this._resolveWorkspaceContext(userId, options);
+    const filter = workspaceService.buildChatSessionScopeFilter(userId, workspaceContext, { _id: sessionId });
+    const session = await ChatSession.findOne(filter);
+    if (!session) throw new ApiError(404, 'Session not found');
+
+    if (updates.title !== undefined) {
+      const trimmedTitle = typeof updates.title === 'string' ? updates.title.trim() : '';
+      if (!trimmedTitle || trimmedTitle.length > 200) {
+        throw new ApiError(400, 'Session title must be between 1 and 200 characters', 'VALIDATION_ERROR');
+      }
+      session.title = trimmedTitle;
+    }
+
+    if (updates.documentIds !== undefined) {
+      const { uniqueIds, authorizedIds } = await this._resolveAuthorizedScopedDocuments(
+        userId,
+        workspaceContext,
+        updates.documentIds
+      );
+      if (uniqueIds.length > 0 && authorizedIds.length !== uniqueIds.length) {
+        throw new ApiError(404, 'Selected document not found', 'DOCUMENT_NOT_FOUND');
+      }
+      session.scopedDocuments = authorizedIds;
+      session.document = authorizedIds.length === 1 ? authorizedIds[0] : undefined;
+    }
+
+    await session.save();
+    const [enriched] = await this._attachScopedDocuments([session]);
+    return enriched;
   }
   
-  async deleteSession(sessionId, userId) {
-    const session = await ChatSession.findOneAndDelete({ _id: sessionId, user: userId });
+  async deleteSession(sessionId, userId, options = {}) {
+    const workspaceContext = await this._resolveWorkspaceContext(userId, options);
+    const filter = workspaceService.buildChatSessionScopeFilter(userId, workspaceContext, { _id: sessionId });
+    const session = await ChatSession.findOneAndDelete(filter);
     if (!session) throw new ApiError(404, 'Session not found');
     await ChatMessage.deleteMany({ session: sessionId });
     return session;
   }
   
   _classifyAiError(err, payload = null) {
-    const upstreamStatus = err?.response?.status;
-    const errorCode = err?.response?.data?.error_code || payload?.error_code;
-    const axiosCode = err?.code;
-
-    if (
-      upstreamStatus === 504 ||
-      errorCode === 'AI_PROVIDER_TIMEOUT' ||
-      axiosCode === 'ECONNABORTED' ||
-      axiosCode === 'ETIMEDOUT'
-    ) {
-      return new ApiError(
-        504,
-        'The AI service timed out while generating a response. Please try again.',
-        'AI_PROVIDER_TIMEOUT'
-      );
-    }
-
-    if (
-      upstreamStatus === 503 ||
-      errorCode === 'AI_PROVIDER_UNAVAILABLE' ||
-      axiosCode === 'ECONNREFUSED' ||
-      axiosCode === 'ENOTFOUND' ||
-      (err && !err.response)
-    ) {
-      return new ApiError(
-        503,
-        'The AI service is temporarily unavailable. Please try again in a moment.',
-        'AI_PROVIDER_UNAVAILABLE'
-      );
-    }
-
-    return new ApiError(
-      502,
-      'Unable to process your question right now. Please try again.',
-      'AI_PROCESSING_ERROR'
+    return classifyUpstreamAiError(
+      err,
+      payload,
+      'Unable to process your question right now. Please try again.'
     );
   }
 
-  async sendMessage(sessionId, userId, role, question, documentIds = [], timeContext = null) {
+  async sendMessage(sessionId, userId, role, question, documentIds = undefined, timeContext = null, options = {}) {
     const ownerIdStr = userId ? String(userId).trim() : '';
     if (!ownerIdStr || !mongoose.Types.ObjectId.isValid(ownerIdStr)) {
       throw new ApiError(400, 'Valid user identifier is required', 'INVALID_OWNER_ID');
     }
 
-    // Verify session ownership
-    const session = await ChatSession.findOne({ _id: sessionId, user: ownerIdStr });
+    const workspaceContext = await this._resolveWorkspaceContext(ownerIdStr, options);
+
+    // Verify session ownership (always creator-private) & additive workspace scoping
+    const sessionFilter = workspaceService.buildChatSessionScopeFilter(ownerIdStr, workspaceContext, { _id: sessionId });
+    const session = await ChatSession.findOne(sessionFilter);
     if (!session) throw new ApiError(404, 'Session not found');
 
     // Always resolve current time from server clock using validated user timezone/locale
     const serverTimeContext = resolveServerTimeContext(timeContext);
     
-    // Get user's allowed document IDs strictly scoped to owner (newest first for large-catalog prioritization)
-    const hasExplicitSelection = Array.isArray(documentIds) && documentIds.length > 0;
+    // Get user's allowed document IDs strictly scoped to owner + personal workspace (newest first)
+    const fallbackSessionScopeIds = Array.isArray(session.scopedDocuments) && session.scopedDocuments.length > 0
+      ? session.scopedDocuments.map((id) => String(id))
+      : (session.document ? [String(session.document)] : []);
+    const effectiveRequestedIds = Array.isArray(documentIds)
+      ? documentIds
+      : fallbackSessionScopeIds;
+    const hasExplicitSelection = Array.isArray(effectiveRequestedIds) && effectiveRequestedIds.length > 0;
     const docProjection = '_id title originalFilename category predictedCategory status createdAt metadata.extracted_title metadata.keywords metadata.summary_snippet';
-    let docs;
-    if (hasExplicitSelection) {
-      // Verify user owns these documents
-      docs = await Document.find({
-        _id: { $in: documentIds },
-        owner: ownerIdStr
-      }).sort({ createdAt: -1 }).select(docProjection).lean();
-    } else {
-      // Use only documents owned by this user
-      docs = await Document.find({ owner: ownerIdStr }).sort({ createdAt: -1 }).select(docProjection).lean();
-    }
+    const docFilter = workspaceService.buildDocumentScopeFilter(
+      ownerIdStr,
+      workspaceContext,
+      hasExplicitSelection ? { _id: { $in: effectiveRequestedIds } } : {}
+    );
+    const docs = await Document.find(docFilter).sort({ createdAt: -1 }).select(docProjection).lean();
 
     const docTitleMap = {};
     const eligibleDocIds = [];
@@ -180,25 +351,13 @@ class ChatService {
 
     const documentCatalog = selectPrioritizedCatalog(fullCatalog, question, MAX_CHAT_CATALOG_ITEMS);
     
-    // Get prior chat history for context before executing AI call
+    // Get prior chat history for context before executing AI call, bounded by character budget
     const history = await ChatMessage.find({ session: sessionId })
       .sort({ createdAt: -1, _id: -1 })
       .limit(10)
       .lean();
-    
-    const chatHistory = history.reverse().map(m => {
-      const item = {
-        role: m.role,
-        content: m.content
-      };
-      if (m.createdAt) {
-        const dt = new Date(m.createdAt);
-        if (!Number.isNaN(dt.getTime())) {
-          item.created_at = dt.toISOString();
-        }
-      }
-      return item;
-    });
+
+    const chatHistory = buildBoundedChatHistory(history);
 
     // Prefer indexed Qdrant/BM25 owner_id filtering when >2,000 unselected documents exist;
     // keep explicit allowed_document_ids (excluding failed docs, and keeping [] when zero eligible) otherwise.
@@ -210,6 +369,8 @@ class ChatService {
     const chatPayload = {
       question,
       owner_id: ownerIdStr,
+      workspace_id: workspaceContext.workspaceIdStr,
+      workspace_strict: Boolean(workspaceContext.strictWorkspaceFilter),
       document_catalog: documentCatalog,
       chat_history: chatHistory,
       pending_clarification: session.pendingClarification || null,

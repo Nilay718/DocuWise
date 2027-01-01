@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import ProtectedRoute from './ProtectedRoute';
 import AdminRoute from './AdminRoute';
@@ -15,18 +15,30 @@ import ForgotPasswordPage from '../pages/ForgotPasswordPage';
 import ResetPasswordPage from '../pages/ResetPasswordPage';
 import VerifyEmailPage from '../pages/VerifyEmailPage';
 import WelcomePage from '../pages/WelcomePage';
-import DashboardPage from '../pages/DashboardPage';
-import DocumentsPage from '../pages/DocumentsPage';
-import UploadPage from '../pages/UploadPage';
-import DocumentDetailPage from '../pages/DocumentDetailPage';
-import SearchPage from '../pages/SearchPage';
-import ChatPage from '../pages/ChatPage';
-import ProfilePage from '../pages/ProfilePage';
-import AdminDashboardPage from '../pages/AdminDashboardPage';
-import UserManagementPage from '../pages/UserManagementPage';
-import FeedbackPage from '../pages/FeedbackPage';
-import AdminFeedbackPage from '../pages/AdminFeedbackPage';
 import NotFoundPage from '../pages/NotFoundPage';
+
+const DashboardPage = lazy(() => import('../pages/DashboardPage'));
+const DocumentsPage = lazy(() => import('../pages/DocumentsPage'));
+const UploadPage = lazy(() => import('../pages/UploadPage'));
+const DocumentDetailPage = lazy(() => import('../pages/DocumentDetailPage'));
+const DocumentStudioPage = lazy(() => import('../pages/DocumentStudioPage'));
+const SearchPage = lazy(() => import('../pages/SearchPage'));
+const ChatPage = lazy(() => import('../pages/ChatPage'));
+const ProfilePage = lazy(() => import('../pages/ProfilePage'));
+const AdminDashboardPage = lazy(() => import('../pages/AdminDashboardPage'));
+const UserManagementPage = lazy(() => import('../pages/UserManagementPage'));
+const FeedbackPage = lazy(() => import('../pages/FeedbackPage'));
+const AdminFeedbackPage = lazy(() => import('../pages/AdminFeedbackPage'));
+
+const RouteFallback = () => (
+  <div className="flex items-center justify-center py-20">
+    <LoadingSpinner size="md" message="Loading view..." />
+  </div>
+);
+
+const LazyRoute = ({ children }) => (
+  <Suspense fallback={<RouteFallback />}>{children}</Suspense>
+);
 
 const HomeRoute = () => {
   const { isAuthenticated, user, loading } = useAuth();
@@ -79,19 +91,21 @@ const AppRoutes = () => {
       <Route element={<ProtectedRoute />}>
         <Route path="/welcome" element={<WelcomePage />} />
         <Route element={<Layout />}>
-          <Route path="/dashboard" element={<DashboardPage />} />
-          <Route path="/documents" element={<DocumentsPage />} />
-          <Route path="/upload" element={<UploadPage />} />
-          <Route path="/documents/:id" element={<DocumentDetailPage />} />
-          <Route path="/search" element={<SearchPage />} />
-          <Route path="/chat" element={<ChatPage />} />
-          <Route path="/feedback" element={<FeedbackPage />} />
-          <Route path="/profile" element={<ProfilePage />} />
+          <Route path="/dashboard" element={<LazyRoute><DashboardPage /></LazyRoute>} />
+          <Route path="/documents" element={<LazyRoute><DocumentsPage /></LazyRoute>} />
+          <Route path="/studio/new" element={<LazyRoute><DocumentStudioPage /></LazyRoute>} />
+          <Route path="/documents/:id/edit" element={<LazyRoute><DocumentStudioPage /></LazyRoute>} />
+          <Route path="/upload" element={<LazyRoute><UploadPage /></LazyRoute>} />
+          <Route path="/documents/:id" element={<LazyRoute><DocumentDetailPage /></LazyRoute>} />
+          <Route path="/search" element={<LazyRoute><SearchPage /></LazyRoute>} />
+          <Route path="/chat" element={<LazyRoute><ChatPage /></LazyRoute>} />
+          <Route path="/feedback" element={<LazyRoute><FeedbackPage /></LazyRoute>} />
+          <Route path="/profile" element={<LazyRoute><ProfilePage /></LazyRoute>} />
           
           <Route element={<AdminRoute />}>
-            <Route path="/admin" element={<AdminDashboardPage />} />
-            <Route path="/admin/users" element={<UserManagementPage />} />
-            <Route path="/admin/feedback" element={<AdminFeedbackPage />} />
+            <Route path="/admin" element={<LazyRoute><AdminDashboardPage /></LazyRoute>} />
+            <Route path="/admin/users" element={<LazyRoute><UserManagementPage /></LazyRoute>} />
+            <Route path="/admin/feedback" element={<LazyRoute><AdminFeedbackPage /></LazyRoute>} />
           </Route>
         </Route>
       </Route>
